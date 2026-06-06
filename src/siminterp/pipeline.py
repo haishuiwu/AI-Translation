@@ -1,0 +1,786 @@
+from __future__ import annotations
+
+import queue
+import threading
+import time
+import tempfile
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Deque, Dict, Optional, Union
+
+import speech_recognition as sr
+
+from .asr_correction import ASRCorrectionEngine
+from .audio.metrics import PipelineMetrics
+from .audio.rolling_buffer import RollingAudioBuffer
+from .audio.stream_capture import VADStreamCapture
+from .correction import CorrectionEngine
+from .config import AppConfig
+from .dictionary import preprocess_text
+from .logging_utils import RichLogger
+from .segments import Segment, SegmentStore
+from .transcription.engines import Transcriber
+from .transcription.providers import ASREvent, StreamingCallbacks
+from .translation.openai_translator import OpenAITranslator
+from .tts.speech import TTSEngineProtocol
+
+
+@dataclass(slots=True)
+class TranscriptItem:
+    text: str
+    received_at: float
+    asr_ms: float = 0.0
+    segment_id: str = ""
+    status: str = "final"
+
+
+@dataclass(slots=True)
+class AudioWorkItem:
+    path: Path
+    received_at: float
+    segment_id: str = ""
+    status: str = "final"
+
+
+class InterpretationPipeline:
+    def __init__(
+        self,
+        config: AppConfig,
+        logger: RichLogger,
+        transcriber: Transcriber,
+        dictionary: Optional[Dict[str, str]] = None,
+        translator: Optional[OpenAITranslator] = None,
+        tts_engine: Optional[TTSEngineProtocol] = None,
+    ) -> None:
+        self.config = config
+        self.logger = logger
+        self.transcriber = transcriber
+        self.dictionary = dictionary or {}
+        self.translator = translator
+        self.tts_engine = tts_engine
+
+        self.recognizer = sr.Recognizer()
+        self.audio_queue: "queue.Queue[Optional[Union[Path, AudioWorkItem]]]" = queue.Queue()
+        self.partial_audio_queue: "queue.Queue[Optional[AudioWorkItem]]" = queue.Queue(maxsize=1)
+        self.transcription_queue: "queue.Queue[Optional[Union[str, TranscriptItem]]]" = queue.Queue()
+        self.translation_queue: Optional["queue.Queue[Optional[Union[str, TranscriptItem]]]"] = (
+            queue.Queue() if translator is not None and config.enable_translation else None
+        )
+        self.tts_queue: Optional["queue.Queue[Optional[str]]"] = (
+            queue.Queue() if tts_engine is not None and config.enable_tts else None
+        )
+        self.previous_chunks: Deque[str] = deque(maxlen=config.chunk_history)
+        self.segment_store = SegmentStore()
+        self.correction_engine: Optional[CorrectionEngine] = (
+            CorrectionEngine(translator, window=config.correction_window)
+            if translator is not None and config.correction_enabled
+            else None
+        )
+        self.asr_correction_engine: Optional[ASRCorrectionEngine] = (
+            ASRCorrectionEngine(
+                translator,
+                window=getattr(config, "asr_correction_window", 3),
+                max_revisions=getattr(config, "asr_correction_max_revisions", 2),
+            )
+            if translator is not None and bool(getattr(config, "asr_correction_enabled", True))
+            else None
+        )
+        self.threads: list[threading.Thread] = []
+        self._stopping = threading.Event()
+        self._paused = threading.Event()
+        self._stop_listening = None
+        self._vad_capture: Optional[VADStreamCapture] = None
+        self._rolling_buffer: Optional[RollingAudioBuffer] = None
+        self._active_partial_id = ""
+        self._partial_lock = threading.Lock()
+        self._last_partial_at = 0.0
+        self._streaming_segment_ids: dict[str, str] = {}
+
+    def start(self) -> None:
+        self._stopping.clear()
+        self._paused.clear()
+        self._start_workers()
+
+        if self._use_vad_capture():
+            self._start_vad_capture()
+            return
+
+        self._start_legacy_capture()
+
+    def _start_legacy_capture(self) -> None:
+        microphone = sr.Microphone(device_index=self.config.input_device_index)
+        self.recognizer.pause_threshold = self.config.pause_threshold
+        with microphone as source:
+            self.logger.log_panel(
+                f"Adjusting for ambient noise... (Language: {self.config.input_language})",
+                "ACTION",
+                "blue1",
+            )
+            self.recognizer.adjust_for_ambient_noise(source, duration=self.config.ambient_duration)
+
+        self._stop_listening = self.recognizer.listen_in_background(
+            sr.Microphone(device_index=self.config.input_device_index),
+            self._callback,
+            phrase_time_limit=self.config.phrase_time_limit,
+        )
+        self.logger.log_panel("Start speaking. Press Stop to exit", "ACTION", "green1")
+
+    def _start_vad_capture(self) -> None:
+        if self._use_provider_streaming_asr():
+            self._start_provider_stream()
+        elif self._use_rolling_partial_asr():
+            max_seconds = max(
+                float(getattr(self.config, "partial_window_seconds", 6.0)),
+                float(getattr(self.config, "max_segment_seconds", 8.0)),
+            )
+            self._rolling_buffer = RollingAudioBuffer(
+                sample_rate=16000,
+                sample_width=2,
+                channels=1,
+                max_seconds=max_seconds,
+            )
+        self._vad_capture = VADStreamCapture(
+            config=self.config,
+            logger=self.logger,
+            on_segment=self._discard_audio_file if self._use_provider_streaming_asr() else self._enqueue_audio_file,
+            on_frame=self._push_provider_audio if self._use_provider_streaming_asr() else (
+                self._handle_audio_frame if self._use_rolling_partial_asr() else None
+            ),
+            is_active=lambda: not self._stopping.is_set() and not self._paused.is_set(),
+        )
+        self._vad_capture.start()
+        self.logger.log_panel("Start speaking. VAD segmentation is active.", "ACTION", "green1")
+
+    def _use_vad_capture(self) -> bool:
+        return bool(
+            getattr(self.config, "vad_enabled", False)
+            or getattr(self.config, "audio_capture_mode", "legacy") == "vad"
+        )
+
+    def _use_streaming_asr(self) -> bool:
+        return bool(self._use_vad_capture() and getattr(self.config, "streaming_asr_enabled", False))
+
+    def _use_rolling_partial_asr(self) -> bool:
+        return bool(self._use_streaming_asr() and not self._use_provider_streaming_asr())
+
+    def _use_provider_streaming_asr(self) -> bool:
+        return bool(
+            self._use_vad_capture()
+            and getattr(self.config, "asr_provider", "") == "dashscope_realtime"
+            and callable(getattr(self.transcriber, "start_stream", None))
+            and callable(getattr(self.transcriber, "push_audio", None))
+        )
+
+    def pause(self) -> None:
+        if self._stopping.is_set():
+            return
+        self._paused.set()
+        if self._vad_capture is not None:
+            self._vad_capture.reset()
+        if self._rolling_buffer is not None:
+            self._rolling_buffer.clear()
+        self._clear_active_partial()
+        self._streaming_segment_ids.clear()
+        drained = self._drain_pending_work()
+        self.logger.log_panel(
+            f"Paused. Cleared {drained} pending chunk(s).",
+            "ACTION",
+            "yellow",
+        )
+
+    def resume(self) -> None:
+        if self._stopping.is_set():
+            return
+        self._paused.clear()
+        self.logger.log_panel("Resumed listening.", "ACTION", "green1")
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused.is_set()
+
+    def stop(self) -> None:
+        self._stopping.set()
+        self._paused.clear()
+        if self._vad_capture:
+            self._vad_capture.stop(timeout=self.config.stop_join_timeout)
+            self._vad_capture = None
+        stop_stream = getattr(self.transcriber, "stop_stream", None)
+        if callable(stop_stream):
+            stop_stream()
+        if self._rolling_buffer is not None:
+            self._rolling_buffer.clear()
+        if self._stop_listening:
+            self._stop_listening(wait_for_stop=False)
+            self._stop_listening = None
+        
+        self._drain_pending_work()
+
+        self.logger.log_panel("Stopping listening...", "ACTION", "magenta3")
+        self._shutdown_workers()
+        self.logger.save_transcript()
+
+    def run(self) -> None:
+        self.start()
+        self.logger.log_panel("Start speaking. Press CTRL+C to exit", "ACTION", "green1")
+        try:
+            while True:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.stop()
+
+    def _start_workers(self) -> None:
+        if self._use_vad_capture():
+            if not self._use_provider_streaming_asr():
+                audio_thread = threading.Thread(target=self._audio_worker, daemon=True)
+                audio_thread.start()
+                self.threads.append(audio_thread)
+            if self._use_rolling_partial_asr():
+                partial_thread = threading.Thread(target=self._partial_audio_worker, daemon=True)
+                partial_thread.start()
+                self.threads.append(partial_thread)
+
+        transcription_thread = threading.Thread(target=self._transcription_worker, daemon=True)
+        transcription_thread.start()
+        self.threads.append(transcription_thread)
+
+        if self.translation_queue is not None and self.translator:
+            translation_thread = threading.Thread(target=self._translation_worker, daemon=True)
+            translation_thread.start()
+            self.threads.append(translation_thread)
+
+        if self.tts_queue is not None and self.tts_engine:
+            tts_thread = threading.Thread(target=self._tts_worker, daemon=True)
+            tts_thread.start()
+            self.threads.append(tts_thread)
+
+    def _shutdown_workers(self) -> None:
+        # Send termination signals
+        if self._use_vad_capture():
+            if not self._use_provider_streaming_asr():
+                self.audio_queue.put(None)
+        if self._use_rolling_partial_asr():
+            self.partial_audio_queue.put(None)
+        self.transcription_queue.put(None)
+        if self.translation_queue is not None:
+            self.translation_queue.put(None)
+        if self.tts_queue is not None:
+            self.tts_queue.put(None)
+        
+        # Wait for threads to finish with a timeout to avoid hanging
+        for thread in self.threads:
+            thread.join(timeout=self.config.stop_join_timeout)
+
+    def _drain_queue(self, target_queue: "queue.Queue") -> int:
+        drained = 0
+        while True:
+            try:
+                item = target_queue.get_nowait()
+            except queue.Empty:
+                break
+            else:
+                drained += 1
+                if isinstance(item, AudioWorkItem):
+                    item.path.unlink(missing_ok=True)
+                elif isinstance(item, Path):
+                    item.unlink(missing_ok=True)
+                try:
+                    target_queue.task_done()
+                except ValueError:
+                    pass
+        return drained
+
+    def _drain_pending_work(self) -> int:
+        drained = self._drain_queue(self.audio_queue)
+        drained += self._drain_queue(self.partial_audio_queue)
+        drained += self._drain_queue(self.transcription_queue)
+        if self.translation_queue:
+            drained += self._drain_queue(self.translation_queue)
+        if self.tts_queue:
+            drained += self._drain_queue(self.tts_queue)
+        return drained
+
+    def _callback(self, recognizer: sr.Recognizer, audio: sr.AudioData) -> None:
+        if self._stopping.is_set() or self._paused.is_set():
+            return
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as buffer:
+                buffer.write(audio.get_wav_data())
+                temp_path = Path(buffer.name)
+
+            self._transcribe_audio_file(temp_path)
+        except Exception as error:  # pragma: no cover - runtime safety
+            self.logger.log_exception(error)
+        finally:
+            if temp_path:
+                temp_path.unlink(missing_ok=True)
+
+    def _enqueue_audio_file(self, audio_path: Path) -> None:
+        if self._stopping.is_set() or self._paused.is_set():
+            audio_path.unlink(missing_ok=True)
+            return
+        segment_id = self._take_active_partial_id()
+        if self._rolling_buffer is not None:
+            self._rolling_buffer.clear()
+        self._drain_queue(self.partial_audio_queue)
+        self.audio_queue.put(
+            AudioWorkItem(
+                path=audio_path,
+                received_at=time.monotonic(),
+                segment_id=segment_id,
+                status="final",
+            )
+        )
+
+    def _handle_audio_frame(self, frame: bytes) -> None:
+        if self._rolling_buffer is None or self._stopping.is_set() or self._paused.is_set():
+            return
+        self._rolling_buffer.append(frame)
+        now = time.monotonic()
+        interval_seconds = max(0.2, getattr(self.config, "partial_update_interval_ms", 1000) / 1000.0)
+        if now - self._last_partial_at < interval_seconds:
+            return
+        self._last_partial_at = now
+        path = self._rolling_buffer.write_snapshot_wav(
+            getattr(self.config, "partial_window_seconds", 6.0),
+            min_seconds=max(0.3, float(getattr(self.config, "min_segment_seconds", 0.5))),
+        )
+        if path is None:
+            return
+        self._replace_pending_partial(
+            AudioWorkItem(
+                path=path,
+                received_at=now,
+                segment_id=self._ensure_active_partial_id(),
+                status="partial",
+            )
+        )
+
+    def _ensure_active_partial_id(self) -> str:
+        with self._partial_lock:
+            if not self._active_partial_id:
+                self._active_partial_id = self.segment_store.add_partial().segment_id
+            return self._active_partial_id
+
+    def _take_active_partial_id(self) -> str:
+        with self._partial_lock:
+            segment_id = self._active_partial_id
+            self._active_partial_id = ""
+            return segment_id
+
+    def _clear_active_partial(self) -> None:
+        with self._partial_lock:
+            self._active_partial_id = ""
+
+    def _is_current_partial(self, segment_id: str) -> bool:
+        with self._partial_lock:
+            return bool(segment_id and segment_id == self._active_partial_id)
+
+    def _accepts_partial(self, segment_id: str) -> bool:
+        return self._use_provider_streaming_asr() or self._is_current_partial(segment_id)
+
+    def _replace_pending_partial(self, item: AudioWorkItem) -> None:
+        self._drain_queue(self.partial_audio_queue)
+        try:
+            self.partial_audio_queue.put_nowait(item)
+        except queue.Full:
+            item.path.unlink(missing_ok=True)
+
+    def _discard_audio_file(self, audio_path: Path) -> None:
+        audio_path.unlink(missing_ok=True)
+
+    def _start_provider_stream(self) -> None:
+        start_stream = getattr(self.transcriber, "start_stream", None)
+        if not callable(start_stream):
+            return
+        callbacks = StreamingCallbacks(
+            on_partial=lambda event: self._on_streaming_asr_event(event, "partial"),
+            on_final=lambda event: self._on_streaming_asr_event(event, "final"),
+            on_error=self._on_streaming_asr_error,
+        )
+        start_stream(callbacks)
+
+    def _push_provider_audio(self, frame: bytes) -> None:
+        push_audio = getattr(self.transcriber, "push_audio", None)
+        if callable(push_audio):
+            push_audio(frame)
+
+    def _on_streaming_asr_event(self, event: ASREvent, status: str) -> None:
+        if self._stopping.is_set() or self._paused.is_set():
+            return
+        text = event.text.strip()
+        if not text:
+            return
+        segment_id = self._internal_stream_segment_id(event.segment_id)
+        if status == "final":
+            self._streaming_segment_ids.pop(event.segment_id, None)
+        self.transcription_queue.put(
+            TranscriptItem(
+                text=text,
+                received_at=event.received_at or time.monotonic(),
+                asr_ms=event.asr_ms,
+                segment_id=segment_id,
+                status=status,
+            )
+        )
+        self._log_pipeline_metrics(PipelineMetrics(stage=f"{status}_asr", asr_ms=event.asr_ms))
+
+    def _internal_stream_segment_id(self, external_id: str) -> str:
+        external_id = external_id.strip() or f"dashscope_{time.monotonic_ns()}"
+        segment_id = self._streaming_segment_ids.get(external_id)
+        if segment_id:
+            return segment_id
+        segment_id = self.segment_store.add_partial().segment_id
+        self._streaming_segment_ids[external_id] = segment_id
+        return segment_id
+
+    def _on_streaming_asr_error(self, error: Exception) -> None:
+        self.logger.log_panel(f"DashScope ASR error: {error}", "ASR", "yellow")
+
+    def _audio_worker(self) -> None:
+        while True:
+            item = self.audio_queue.get()
+            if item is None:
+                self.audio_queue.task_done()
+                break
+            try:
+                if self._stopping.is_set() or self._paused.is_set():
+                    continue
+                if isinstance(item, AudioWorkItem):
+                    self._transcribe_audio_file(
+                        item.path,
+                        segment_id=item.segment_id,
+                        status=item.status,
+                        received_at=item.received_at,
+                    )
+                else:
+                    self._transcribe_audio_file(item)
+            except Exception as error:  # pragma: no cover - runtime safety
+                self.logger.log_exception(error)
+            finally:
+                if isinstance(item, AudioWorkItem):
+                    item.path.unlink(missing_ok=True)
+                else:
+                    item.unlink(missing_ok=True)
+                self.audio_queue.task_done()
+
+    def _partial_audio_worker(self) -> None:
+        while True:
+            item = self.partial_audio_queue.get()
+            if item is None:
+                self.partial_audio_queue.task_done()
+                break
+            try:
+                if self._stopping.is_set() or self._paused.is_set():
+                    continue
+                if not self._accepts_partial(item.segment_id):
+                    continue
+                self._transcribe_audio_file(
+                    item.path,
+                    segment_id=item.segment_id,
+                    status="partial",
+                    received_at=item.received_at,
+                )
+            except Exception as error:  # pragma: no cover - runtime safety
+                self.logger.log_exception(error)
+            finally:
+                item.path.unlink(missing_ok=True)
+                self.partial_audio_queue.task_done()
+
+    def _transcribe_audio_file(
+        self,
+        audio_path: Path,
+        *,
+        segment_id: str = "",
+        status: str = "final",
+        received_at: Optional[float] = None,
+    ) -> None:
+        if self._stopping.is_set() or self._paused.is_set():
+            return
+        received_at = received_at or time.monotonic()
+        text = self.transcriber.transcribe_file(audio_path, self.config.input_language)
+        asr_ms = (time.monotonic() - received_at) * 1000.0
+        text = preprocess_text(text, self.dictionary)
+        cleaned = text.strip()
+        if cleaned and not self._stopping.is_set() and not self._paused.is_set():
+            if status == "partial" and not self._accepts_partial(segment_id):
+                return
+            self.transcription_queue.put(
+                TranscriptItem(
+                    text=cleaned,
+                    received_at=received_at,
+                    asr_ms=asr_ms,
+                    segment_id=segment_id,
+                    status=status,
+                )
+            )
+            self._log_pipeline_metrics(PipelineMetrics(stage=f"{status}_asr", asr_ms=asr_ms))
+
+    def _transcription_worker(self) -> None:
+        while True:
+            item = self.transcription_queue.get()
+            if item is None:
+                self.transcription_queue.task_done()
+                break
+            if self._stopping.is_set() or self._paused.is_set():
+                self.transcription_queue.task_done()
+                continue
+            text = item.text if isinstance(item, TranscriptItem) else item
+            status = item.status if isinstance(item, TranscriptItem) else "final"
+            if status == "partial":
+                if not self._accepts_partial(item.segment_id):
+                    self.transcription_queue.task_done()
+                    continue
+                self.logger.log_text(f"原文(临时): {text}")
+            else:
+                log_transcript = getattr(self.logger, "log_transcript", None)
+                if callable(log_transcript):
+                    log_transcript(text)
+                else:
+                    self.logger.log_text(text)
+            if self.translation_queue is not None:
+                self._enqueue_translation(item)
+            self.transcription_queue.task_done()
+
+    def _enqueue_translation(self, item: Union[str, TranscriptItem]) -> None:
+        assert self.translation_queue is not None
+        if isinstance(item, TranscriptItem) and item.status == "partial":
+            self._drop_pending_partials()
+        dropped = 0
+        while self.translation_queue.qsize() >= self.config.max_translation_queue:
+            try:
+                self.translation_queue.get_nowait()
+            except queue.Empty:
+                break
+            else:
+                dropped += 1
+                try:
+                    self.translation_queue.task_done()
+                except ValueError:
+                    pass
+        if dropped:
+            self._log_queue_status(
+                f"Dropped {dropped} stale transcript chunk(s); translation queue size={self.translation_queue.qsize()}."
+            )
+        self.translation_queue.put(item)
+        self._log_pipeline_metrics(PipelineMetrics(stage="queue"))
+
+    def _drop_pending_partials(self) -> None:
+        assert self.translation_queue is not None
+        kept: list[Union[str, TranscriptItem]] = []
+        dropped = 0
+        while True:
+            try:
+                item = self.translation_queue.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(item, TranscriptItem) and item.status == "partial":
+                dropped += 1
+            else:
+                kept.append(item)
+            try:
+                self.translation_queue.task_done()
+            except ValueError:
+                pass
+        for item in kept:
+            self.translation_queue.put(item)
+        if dropped:
+            self._log_queue_status(f"Dropped {dropped} stale partial transcript chunk(s).")
+
+    def _log_queue_status(self, message: str) -> None:
+        log_queue_status = getattr(self.logger, "log_queue_status", None)
+        if callable(log_queue_status):
+            log_queue_status(message)
+        else:
+            self.logger.log_panel(message, "QUEUE", "yellow")
+
+    def _translation_worker(self) -> None:
+        assert self.translation_queue is not None
+        assert self.translator is not None
+        while True:
+            item = self.translation_queue.get()
+            if item is None:
+                self.translation_queue.task_done()
+                break
+            if self._stopping.is_set() or self._paused.is_set():
+                self.translation_queue.task_done()
+                continue
+            try:
+                text = item.text if isinstance(item, TranscriptItem) else item
+                status = item.status if isinstance(item, TranscriptItem) else "final"
+                if status == "partial" and not self._accepts_partial(item.segment_id):
+                    continue
+                translation_started_at = time.monotonic()
+                translated = self.translator.translate(
+                    sentence=text,
+                    target_language=self.config.translation_language,
+                    previous_chunks=self.previous_chunks,
+                    topic=self.config.topic,
+                )
+                translation_ms = (time.monotonic() - translation_started_at) * 1000.0
+                if self._stopping.is_set() or self._paused.is_set():
+                    continue
+                if status == "partial":
+                    if not self._accepts_partial(item.segment_id):
+                        continue
+                    segment = self.segment_store.upsert_partial(item.segment_id, text, translated)
+                    self._log_translation(segment, status="partial")
+                    self._log_pipeline_metrics(
+                        PipelineMetrics(
+                            stage="partial_translation",
+                            asr_ms=item.asr_ms,
+                            translation_ms=translation_ms,
+                            total_ms=(time.monotonic() - item.received_at) * 1000.0,
+                        )
+                    )
+                    continue
+
+                segment_id = item.segment_id if isinstance(item, TranscriptItem) else ""
+                if segment_id:
+                    segment = self.segment_store.finalize(segment_id, text, translated)
+                else:
+                    segment = self.segment_store.add(text, translated)
+                self._log_translation(segment, status="final")
+                total_ms = None
+                asr_ms = None
+                if isinstance(item, TranscriptItem):
+                    asr_ms = item.asr_ms
+                    total_ms = (time.monotonic() - item.received_at) * 1000.0
+                self._log_pipeline_metrics(
+                    PipelineMetrics(
+                        stage="translation",
+                        asr_ms=asr_ms,
+                        translation_ms=translation_ms,
+                        total_ms=total_ms,
+                    )
+                )
+                self._sync_previous_chunks()
+                self._correct_recent_sources()
+                self._correct_recent_segments()
+                if self.tts_queue is not None:
+                    self.tts_queue.put(translated)
+            except Exception as error:  # pragma: no cover - runtime safety
+                self.logger.log_exception(error)
+            finally:
+                self.translation_queue.task_done()
+
+    def _log_pipeline_metrics(self, metrics: PipelineMetrics) -> None:
+        metrics.audio_queue = self.audio_queue.qsize()
+        metrics.transcription_queue = self.transcription_queue.qsize()
+        metrics.translation_queue = self.translation_queue.qsize() if self.translation_queue else 0
+        log_pipeline_metrics = getattr(self.logger, "log_pipeline_metrics", None)
+        if callable(log_pipeline_metrics):
+            log_pipeline_metrics(metrics)
+
+    def _log_translation(self, segment: Segment, status: Optional[str] = None) -> None:
+        log_translation = getattr(self.logger, "log_translation", None)
+        display_status = status or segment.status
+        if callable(log_translation):
+            try:
+                log_translation(
+                    segment_id=segment.segment_id,
+                    source_text=segment.source_text,
+                    translated_text=segment.translated_text,
+                    status=display_status,
+                )
+                return
+            except TypeError:
+                log_translation(segment.translated_text)
+                return
+        self.logger.log_text(f"Translated: {segment.translated_text}")
+
+    def _log_revision(self, segment: Segment) -> None:
+        log_revision = getattr(self.logger, "log_revision", None)
+        if callable(log_revision):
+            try:
+                log_revision(
+                    segment_id=segment.segment_id,
+                    source_text=segment.source_text,
+                    translated_text=segment.translated_text,
+                    status=segment.status,
+                )
+                return
+            except TypeError:
+                pass
+        self.logger.log_text(f"Revised: {segment.translated_text}")
+
+    def _correct_recent_segments(self) -> None:
+        if self.correction_engine is None:
+            self.segment_store.finalize_older_than_recent(self.config.correction_window)
+            return
+        try:
+            changed = self.correction_engine.correct_recent(
+                self.segment_store,
+                target_language=self.config.translation_language,
+                previous_chunks=self.previous_chunks,
+                topic=self.config.topic,
+            )
+        except Exception as error:  # pragma: no cover - external model resilience
+            self.logger.log_panel(f"Correction skipped: {error}", "CORRECTION", "yellow")
+            return
+        for segment in changed:
+            self._log_revision(segment)
+        if changed:
+            self._sync_previous_chunks()
+
+    def _correct_recent_sources(self) -> None:
+        if self.asr_correction_engine is None or self.translator is None:
+            return
+        try:
+            changed = self.asr_correction_engine.correct_recent_sources(
+                self.segment_store,
+                previous_chunks=self.previous_chunks,
+                topic=self.config.topic,
+            )
+        except Exception as error:  # pragma: no cover - external model resilience
+            self.logger.log_panel(f"ASR correction skipped: {error}", "ASR", "yellow")
+            return
+
+        for segment in changed:
+            if self._stopping.is_set() or self._paused.is_set():
+                return
+            try:
+                segment.translated_text = self.translator.translate(
+                    sentence=segment.source_text,
+                    target_language=self.config.translation_language,
+                    previous_chunks=self.previous_chunks,
+                    topic=self.config.topic,
+                ).strip()
+                segment.updated_at = datetime.now()
+                self._log_revision(segment)
+            except Exception as error:  # pragma: no cover - external model resilience
+                self.logger.log_panel(
+                    f"ASR retranslation skipped for {segment.segment_id}: {error}",
+                    "ASR",
+                    "yellow",
+                )
+        if changed:
+            self._sync_previous_chunks()
+
+    def _sync_previous_chunks(self) -> None:
+        self.previous_chunks.clear()
+        for segment in self.segment_store.entries()[-self.config.chunk_history :]:
+            if segment.translated_text and segment.status != "partial":
+                self.previous_chunks.append(segment.translated_text)
+
+    def _tts_worker(self) -> None:
+        assert self.tts_queue is not None
+        assert self.tts_engine is not None
+        while True:
+            text = self.tts_queue.get()
+            if text is None:
+                self.tts_queue.task_done()
+                break
+            if self._stopping.is_set() or self._paused.is_set():
+                self.tts_queue.task_done()
+                continue
+            try:
+                self.tts_engine.speak(text, self.config.output_device_index)
+            except Exception as error:  # pragma: no cover - runtime safety
+                self.logger.log_exception(error)
+            finally:
+                self.tts_queue.task_done()

@@ -1,0 +1,369 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import queue
+import threading
+import time
+import uuid
+from pathlib import Path
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Protocol
+
+from openai import OpenAI
+
+from ..config import AppConfig
+from .engines import FasterWhisperTranscriber, Transcriber, WhisperCppTranscriber
+
+
+@dataclass(frozen=True, slots=True)
+class ASREvent:
+    text: str
+    status: str
+    segment_id: str = ""
+    received_at: float = 0.0
+    asr_ms: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class StreamingCallbacks:
+    on_partial: Callable[[ASREvent], None]
+    on_final: Callable[[ASREvent], None]
+    on_error: Callable[[Exception], None]
+
+
+class StreamingTranscriber(Protocol):
+    def start_stream(self, callbacks: StreamingCallbacks) -> None:
+        """Start a provider-managed streaming ASR session."""
+
+    def push_audio(self, pcm_frame: bytes) -> None:
+        """Push one PCM audio frame into the streaming ASR session."""
+
+    def stop_stream(self) -> None:
+        """Stop the streaming ASR session and release resources."""
+
+
+class CloudOpenAITranscriber:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: Optional[str],
+        model: str,
+        initial_prompt: str = "",
+        client: Optional[Any] = None,
+    ) -> None:
+        api_key = (api_key or "").strip()
+        if not api_key:
+            raise ValueError(
+                "Cloud ASR provider requires CLOUD_ASR_API_KEY or --cloud-asr-api-key. "
+                "It will not reuse OPENAI_API_KEY automatically."
+            )
+        self.client = client or OpenAI(api_key=api_key, base_url=base_url or None)
+        self.model = model.strip() or "whisper-1"
+        self.initial_prompt = initial_prompt.strip()
+
+    def transcribe_file(self, audio_path: Path, language: str) -> str:
+        with audio_path.open("rb") as handle:
+            kwargs: dict[str, Any] = {"model": self.model, "file": handle}
+            if language:
+                kwargs["language"] = language
+            if self.initial_prompt:
+                kwargs["prompt"] = self.initial_prompt
+            response = self.client.audio.transcriptions.create(**kwargs)
+        return _extract_transcription_text(response)
+
+
+class DashScopeRealtimeTranscriber:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+        language: str = "en",
+        sample_rate: int = 16000,
+        silence_duration_ms: int = 900,
+    ) -> None:
+        api_key = (api_key or "").strip()
+        if not api_key:
+            raise ValueError(
+                "DashScope realtime ASR requires DASHSCOPE_ASR_API_KEY or --dashscope-asr-api-key."
+            )
+        self.api_key = api_key
+        self.base_url = (base_url or "wss://dashscope.aliyuncs.com/api-ws/v1/realtime").strip()
+        self.model = (model or "qwen3-asr-flash-realtime").strip()
+        self.language = (language or "").strip()
+        self.sample_rate = int(sample_rate)
+        self.silence_duration_ms = max(100, int(silence_duration_ms))
+        self._callbacks: Optional[StreamingCallbacks] = None
+        self._frames: "queue.Queue[bytes | None]" = queue.Queue(maxsize=200)
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+
+    def transcribe_file(self, audio_path: Path, language: str) -> str:
+        raise RuntimeError("dashscope_realtime is a streaming ASR provider and does not support file transcription.")
+
+    def start_stream(self, callbacks: StreamingCallbacks) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._callbacks = callbacks
+        self._stop_event.clear()
+        self._frames = queue.Queue(maxsize=200)
+        self._thread = threading.Thread(target=self._run_thread, daemon=True)
+        self._thread.start()
+
+    def push_audio(self, pcm_frame: bytes) -> None:
+        if self._stop_event.is_set() or not pcm_frame:
+            return
+        try:
+            self._frames.put_nowait(bytes(pcm_frame))
+        except queue.Full:
+            try:
+                self._frames.get_nowait()
+                self._frames.task_done()
+            except queue.Empty:
+                pass
+            try:
+                self._frames.put_nowait(bytes(pcm_frame))
+            except queue.Full:
+                pass
+
+    def stop_stream(self) -> None:
+        self._stop_event.set()
+        try:
+            self._frames.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._thread:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def _run_thread(self) -> None:
+        try:
+            asyncio.run(self._run())
+        except Exception as error:  # pragma: no cover - runtime network resilience
+            self._emit_error(error)
+
+    async def _run(self) -> None:
+        try:
+            import websockets
+        except ImportError as error:  # pragma: no cover - environment guard
+            self._emit_error(error)
+            return
+
+        uri = self._build_uri()
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "OpenAI-Beta": "realtime=v1",
+        }
+
+        try:
+            async with websockets.connect(
+                uri,
+                additional_headers=headers,
+                ping_interval=20,
+                ping_timeout=20,
+                max_size=8 * 1024 * 1024,
+            ) as websocket:
+                await self._send_session_update(websocket)
+                receiver = asyncio.create_task(self._receive_events(websocket))
+                sender = asyncio.create_task(self._send_audio(websocket))
+                done, pending = await asyncio.wait(
+                    {receiver, sender},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                for task in done:
+                    error = task.exception()
+                    if error:
+                        self._emit_error(error)
+        except TypeError:
+            async with websockets.connect(
+                uri,
+                extra_headers=headers,
+                ping_interval=20,
+                ping_timeout=20,
+                max_size=8 * 1024 * 1024,
+            ) as websocket:
+                await self._send_session_update(websocket)
+                receiver = asyncio.create_task(self._receive_events(websocket))
+                sender = asyncio.create_task(self._send_audio(websocket))
+                done, pending = await asyncio.wait(
+                    {receiver, sender},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                for task in done:
+                    error = task.exception()
+                    if error:
+                        self._emit_error(error)
+
+    def _build_uri(self) -> str:
+        separator = "&" if "?" in self.base_url else "?"
+        return f"{self.base_url}{separator}model={self.model}"
+
+    async def _send_session_update(self, websocket: Any) -> None:
+        transcription: dict[str, Any] = {}
+        if self.language:
+            transcription["language"] = self.language
+        event = {
+            "event_id": self._event_id(),
+            "type": "session.update",
+            "session": {
+                "input_audio_format": "pcm",
+                "sample_rate": self.sample_rate,
+                "input_audio_transcription": transcription,
+                "turn_detection": {
+                    "type": "server_vad",
+                    "silence_duration_ms": self.silence_duration_ms,
+                },
+            },
+        }
+        await websocket.send(json.dumps(event, ensure_ascii=False))
+
+    async def _send_audio(self, websocket: Any) -> None:
+        while not self._stop_event.is_set():
+            try:
+                frame = await asyncio.to_thread(self._frames.get, True, 0.1)
+            except queue.Empty:
+                continue
+            try:
+                if frame is None:
+                    break
+                event = {
+                    "event_id": self._event_id(),
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(frame).decode("ascii"),
+                }
+                await websocket.send(json.dumps(event))
+            finally:
+                self._frames.task_done()
+        try:
+            await websocket.send(json.dumps({"event_id": self._event_id(), "type": "session.finish"}))
+        except Exception:
+            pass
+
+    async def _receive_events(self, websocket: Any) -> None:
+        started_at: dict[str, float] = {}
+        async for message in websocket:
+            if self._stop_event.is_set():
+                break
+            try:
+                event = json.loads(message)
+            except json.JSONDecodeError:
+                continue
+            event_type = str(event.get("type", ""))
+            if event_type == "error":
+                self._emit_error(RuntimeError(str(event.get("error", event))))
+                continue
+            item_id = str(event.get("item_id") or event.get("id") or event.get("event_id") or "").strip()
+            if event_type.endswith("speech_started"):
+                if item_id:
+                    started_at[item_id] = time.monotonic()
+                continue
+            if "input_audio_transcription.delta" in event_type or "audio_transcription.delta" in event_type:
+                text = self._partial_text(event)
+                if text:
+                    self._emit_transcript(
+                        text=text,
+                        status="partial",
+                        segment_id=item_id,
+                        received_at=started_at.get(item_id, time.monotonic()),
+                    )
+                continue
+            if "input_audio_transcription.completed" in event_type or "audio_transcription.completed" in event_type:
+                text = str(event.get("transcript") or event.get("text") or "").strip()
+                if text:
+                    self._emit_transcript(
+                        text=text,
+                        status="final",
+                        segment_id=item_id,
+                        received_at=started_at.pop(item_id, time.monotonic()),
+                    )
+
+    def _partial_text(self, event: dict[str, Any]) -> str:
+        text = str(event.get("text") or event.get("transcript") or "").strip()
+        delta = str(event.get("delta") or "").strip()
+        stash = str(event.get("stash") or "").strip()
+        parts = [part for part in (text, delta, stash) if part]
+        return " ".join(parts).strip()
+
+    def _emit_transcript(self, *, text: str, status: str, segment_id: str, received_at: float) -> None:
+        if self._callbacks is None:
+            return
+        event = ASREvent(
+            text=text.strip(),
+            status=status,
+            segment_id=segment_id or self._event_id("dashscope"),
+            received_at=received_at,
+            asr_ms=(time.monotonic() - received_at) * 1000.0,
+        )
+        if status == "partial":
+            self._callbacks.on_partial(event)
+        else:
+            self._callbacks.on_final(event)
+
+    def _emit_error(self, error: Exception) -> None:
+        if self._callbacks is not None:
+            self._callbacks.on_error(error)
+
+    def _event_id(self, prefix: str = "event") -> str:
+        return f"{prefix}_{uuid.uuid4().hex}"
+
+
+def create_transcriber_from_config(config: AppConfig) -> Transcriber:
+    provider = getattr(config, "asr_provider", "local_faster_whisper")
+    if provider == "cloud_openai":
+        return CloudOpenAITranscriber(
+            api_key=getattr(config, "cloud_asr_api_key", "") or "",
+            base_url=getattr(config, "cloud_asr_base_url", None),
+            model=getattr(config, "cloud_asr_model", "whisper-1"),
+            initial_prompt=getattr(config, "whisper_initial_prompt", ""),
+        )
+    if provider == "dashscope_realtime":
+        return DashScopeRealtimeTranscriber(
+            api_key=getattr(config, "dashscope_asr_api_key", None) or "",
+            base_url=getattr(config, "dashscope_asr_base_url", "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"),
+            model=getattr(config, "dashscope_asr_model", "qwen3-asr-flash-realtime"),
+            language=getattr(config, "input_language", "en"),
+            silence_duration_ms=getattr(config, "vad_end_silence_ms", 900),
+        )
+
+    if provider != "local_faster_whisper":
+        raise ValueError(f"Unsupported ASR provider: {provider}")
+
+    if config.transcriber == "whispercpp":
+        return WhisperCppTranscriber(config.whisper_model, config.whisper_threads)
+    return FasterWhisperTranscriber(
+        config.whisper_model,
+        config.whisper_threads,
+        device=config.whisper_device,
+        beam_size=config.whisper_beam_size,
+        best_of=config.whisper_best_of,
+        temperature=config.whisper_temperature,
+        condition_on_previous_text=config.whisper_condition_on_previous_text,
+        internal_vad=getattr(config, "whisper_internal_vad", True),
+        initial_prompt=config.whisper_initial_prompt,
+    )
+
+
+def _extract_transcription_text(response: Any) -> str:
+    text = getattr(response, "text", None)
+    if isinstance(text, str):
+        return text.strip()
+
+    if isinstance(response, dict):
+        text = response.get("text")
+        if isinstance(text, str):
+            return text.strip()
+
+    if hasattr(response, "model_dump"):
+        data = response.model_dump()
+        if isinstance(data, dict) and isinstance(data.get("text"), str):
+            return data["text"].strip()
+
+    return str(response).strip()

@@ -1,0 +1,410 @@
+from __future__ import annotations
+
+import argparse
+from typing import Sequence
+
+from .openai_models import (
+    DEFAULT_TTS_MODEL,
+    DEFAULT_TRANSLATION_MODEL,
+    TTS_MODELS,
+    TRANSLATION_MODELS,
+)
+from .asr_presets import ASR_QUALITY_PRESETS
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Simultaneous interpretation tool with modular speech recognition, translation, "
+            "and text-to-speech components."
+        )
+    )
+    parser.add_argument(
+        "--list-devices",
+        action="store_true",
+        help="Only list input and output audio devices, then exit.",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch the graphical user interface.",
+    )
+    parser.add_argument(
+        "--input-device",
+        type=int,
+        help="Index of the microphone to use. Defaults to the system default device.",
+    )
+    parser.add_argument(
+        "--output-device",
+        type=int,
+        help="Index of the playback device to use for audio translation.",
+    )
+    parser.add_argument(
+        "--input-language",
+        default="en",
+        help="Language code expected from the microphone input (e.g., en, zh).",
+    )
+    parser.add_argument(
+        "--target-language",
+        default="zh",
+        help="Language code or name for translation output.",
+    )
+    parser.add_argument(
+        "--translate",
+        action="store_true",
+        help="Enable translation of transcripts using the OpenAI API.",
+    )
+    parser.add_argument(
+        "--audio-capture-mode",
+        choices=["legacy", "vad"],
+        default="legacy",
+        help="Audio segmentation mode. legacy keeps the existing speech_recognition listener; vad uses streaming voice activity segmentation.",
+    )
+    parser.add_argument(
+        "--vad",
+        action="store_true",
+        dest="vad_enabled",
+        help="Shortcut for --audio-capture-mode vad.",
+    )
+    parser.add_argument(
+        "--vad-engine",
+        choices=["energy", "webrtcvad"],
+        default="energy",
+        help="VAD engine. webrtcvad is optional and falls back to energy if unavailable.",
+    )
+    parser.add_argument(
+        "--vad-aggressiveness",
+        type=int,
+        default=2,
+        help="VAD aggressiveness from 0 to 3.",
+    )
+    parser.add_argument(
+        "--vad-pre-roll-ms",
+        type=int,
+        default=300,
+        help="Milliseconds of audio kept before detected speech to avoid missing sentence starts.",
+    )
+    parser.add_argument(
+        "--vad-end-silence-ms",
+        type=int,
+        default=700,
+        help="Milliseconds of silence before a VAD segment is considered complete.",
+    )
+    parser.add_argument(
+        "--min-segment-seconds",
+        type=float,
+        default=0.5,
+        help="Minimum VAD segment duration to send to ASR.",
+    )
+    parser.add_argument(
+        "--max-segment-seconds",
+        type=float,
+        default=10.0,
+        help="Maximum VAD segment duration before a segment is forced out.",
+    )
+    parser.add_argument(
+        "--no-subtitle",
+        action="store_false",
+        dest="enable_subtitle",
+        help="Disable subtitle display in GUI mode.",
+    )
+    parser.add_argument(
+        "--subtitle-font-size",
+        type=int,
+        default=20,
+        help="Font size for the floating subtitle window.",
+    )
+    parser.add_argument(
+        "--subtitle-max-lines",
+        type=int,
+        default=4,
+        help="Number of recent subtitle lines to keep visible, from 3 to 6.",
+    )
+    parser.add_argument(
+        "--subtitle-bilingual",
+        action="store_true",
+        help="Show source text above Chinese subtitles.",
+    )
+    parser.add_argument(
+        "--subtitle-window-not-top",
+        action="store_false",
+        dest="subtitle_always_on_top",
+        default=True,
+        help="Do not keep the floating subtitle window always on top.",
+    )
+    parser.add_argument(
+        "--no-asr-correction",
+        action="store_false",
+        dest="asr_correction_enabled",
+        default=True,
+        help="Disable automatic correction of recent ASR source transcripts.",
+    )
+    parser.add_argument(
+        "--asr-correction-window",
+        type=int,
+        default=3,
+        help="Number of recent source transcript segments that may be corrected, from 1 to 3.",
+    )
+    parser.add_argument(
+        "--asr-correction-max-revisions",
+        type=int,
+        default=2,
+        help="Maximum ASR source revisions allowed per segment.",
+    )
+    parser.add_argument(
+        "--no-correction",
+        action="store_false",
+        dest="correction_enabled",
+        help="Disable automatic correction of recent subtitle lines.",
+    )
+    parser.add_argument(
+        "--correction-window",
+        type=int,
+        default=3,
+        help="Number of recent subtitle lines that may be corrected, from 1 to 3.",
+    )
+    parser.add_argument(
+        "--max-translation-queue",
+        type=int,
+        default=3,
+        help="Maximum pending transcript chunks waiting for translation before stale chunks are dropped.",
+    )
+    parser.add_argument(
+        "--stop-join-timeout",
+        type=float,
+        default=0.8,
+        help="Seconds to wait for each worker during shutdown.",
+    )
+    parser.add_argument(
+        "--base-url",
+        help="Base URL for the OpenAI API (e.g. for using a proxy or compatible service).",
+    )
+    parser.add_argument(
+        "--tts",
+        action="store_true",
+        help="Enable audio playback of translations via OpenAI text-to-speech.",
+    )
+    parser.add_argument(
+        "--model",
+        help=(
+            "OpenAI model identifier to use for translation. "
+            "Currently supported options include gpt-5, gpt-5-mini, gpt-5-nano, gpt-4o, gpt-4o-mini, deepseek-chat, and deepseek-reasoner. "
+            "Can be set via OPENAI_TRANSLATION_MODEL env var."
+        ),
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.0,
+        help="Sampling temperature for translation responses.",
+    )
+    parser.add_argument(
+        "--tts-provider",
+        choices=["openai", "coqui", "edge-tts"],
+        default="openai",
+        help="Text-to-speech provider to use (openai, coqui, or edge-tts).",
+    )
+    parser.add_argument(
+        "--tts-model",
+        help=(
+            "OpenAI text-to-speech model to use when --tts is enabled. "
+            "Select from the latest releases such as gpt-4o-mini-tts, gpt-4.1-tts, or gpt-4.1-mini-tts. "
+            "Can be set via OPENAI_TTS_MODEL env var."
+        ),
+    )
+    parser.add_argument(
+        "--voice",
+        default="alloy",
+        help="Voice preset for text-to-speech playback.",
+    )
+    parser.add_argument(
+        "--tts-speed",
+        type=float,
+        default=1.0,
+        help="Playback speed multiplier for text-to-speech audio.",
+    )
+    parser.add_argument(
+        "--transcriber",
+        choices=["whispercpp", "faster-whisper"],
+        default="faster-whisper",
+        help="Speech-to-text backend to use.",
+    )
+    parser.add_argument(
+        "--asr-provider",
+        choices=["local_faster_whisper", "cloud_openai", "dashscope_realtime"],
+        help=(
+            "ASR provider. local_faster_whisper uses the local faster-whisper backend; "
+            "cloud_openai uses a cloud OpenAI-compatible audio transcription API; "
+            "dashscope_realtime uses Alibaba DashScope realtime ASR."
+        ),
+    )
+    parser.add_argument(
+        "--asr-quality-preset",
+        choices=ASR_QUALITY_PRESETS,
+        default="balanced",
+        help="ASR quality preset used to fill unspecified realtime decoding settings.",
+    )
+    parser.add_argument(
+        "--cloud-asr-api-key",
+        help="API key for cloud ASR. Can be set via CLOUD_ASR_API_KEY.",
+    )
+    parser.add_argument(
+        "--cloud-asr-base-url",
+        help="Base URL for cloud ASR. Can be set via CLOUD_ASR_BASE_URL.",
+    )
+    parser.add_argument(
+        "--cloud-asr-model",
+        help="Model name for cloud ASR. Can be set via CLOUD_ASR_MODEL.",
+    )
+    parser.add_argument(
+        "--dashscope-asr-api-key",
+        help="API key for DashScope realtime ASR. Can be set via DASHSCOPE_ASR_API_KEY.",
+    )
+    parser.add_argument(
+        "--dashscope-asr-base-url",
+        help="WebSocket URL for DashScope realtime ASR. Can be set via DASHSCOPE_ASR_BASE_URL.",
+    )
+    parser.add_argument(
+        "--dashscope-asr-model",
+        help="Model name for DashScope realtime ASR. Can be set via DASHSCOPE_ASR_MODEL.",
+    )
+    parser.add_argument(
+        "--whisper-model",
+        default=None,
+        help="Model name or path for the Whisper backend (e.g., tiny, base.en, small, medium, custom path).",
+    )
+    parser.add_argument(
+        "--whisper-threads",
+        type=int,
+        help="Number of CPU threads for whisper.cpp. Defaults to automatic selection.",
+    )
+    parser.add_argument(
+        "--whisper-device",
+        default="auto",
+        choices=["cpu", "cuda", "auto"],
+        help="Device to use for inference (cpu, cuda, or auto). Default is auto.",
+    )
+    parser.add_argument(
+        "--whisper-beam-size",
+        type=int,
+        default=None,
+        help="Beam size for faster-whisper decoding. Higher values can improve accuracy at higher latency.",
+    )
+    parser.add_argument(
+        "--whisper-best-of",
+        type=int,
+        default=None,
+        help="Number of candidates for faster-whisper sampling fallback.",
+    )
+    parser.add_argument(
+        "--whisper-temperature",
+        type=float,
+        default=0.0,
+        help="Temperature for faster-whisper decoding.",
+    )
+    parser.add_argument(
+        "--no-whisper-condition-on-previous-text",
+        action="store_false",
+        dest="whisper_condition_on_previous_text",
+        default=True,
+        help="Disable faster-whisper conditioning on previous text within the same audio chunk.",
+    )
+    parser.add_argument(
+        "--whisper-initial-prompt",
+        default="",
+        help="Short prompt to help Whisper recognise topic-specific terms.",
+    )
+    parser.add_argument(
+        "--whisper-prompt-max-chars",
+        type=int,
+        default=600,
+        help="Maximum characters kept in the generated Whisper initial prompt.",
+    )
+    parser.add_argument(
+        "--whisper-internal-vad",
+        action="store_true",
+        dest="whisper_internal_vad",
+        default=None,
+        help="Enable faster-whisper internal VAD filtering.",
+    )
+    parser.add_argument(
+        "--no-whisper-internal-vad",
+        action="store_false",
+        dest="whisper_internal_vad",
+        help="Disable faster-whisper internal VAD filtering.",
+    )
+    parser.add_argument(
+        "--streaming-asr",
+        action="store_true",
+        dest="streaming_asr_enabled",
+        default=True,
+        help="Enable rolling-window partial ASR in VAD mode.",
+    )
+    parser.add_argument(
+        "--no-streaming-asr",
+        action="store_false",
+        dest="streaming_asr_enabled",
+        help="Disable rolling-window partial ASR.",
+    )
+    parser.add_argument(
+        "--partial-window-seconds",
+        type=float,
+        default=None,
+        help="Seconds of recent audio used for each partial ASR update.",
+    )
+    parser.add_argument(
+        "--partial-update-interval-ms",
+        type=int,
+        default=None,
+        help="Minimum interval between partial ASR updates.",
+    )
+    parser.add_argument(
+        "--final-merge-window",
+        type=int,
+        default=3,
+        help="Number of recent segments considered when merging final and revised subtitles.",
+    )
+    parser.add_argument(
+        "--history",
+        type=int,
+        default=10,
+        help="Number of previous translated chunks to include as context.",
+    )
+    parser.add_argument(
+        "--phrase-time-limit",
+        type=int,
+        default=8,
+        help="Maximum length of captured phrases in seconds.",
+    )
+    parser.add_argument(
+        "--pause-threshold",
+        type=float,
+        default=0.8,
+        help="Seconds of non-speaking audio before a phrase is considered complete.",
+    )
+    parser.add_argument(
+        "--ambient-duration",
+        type=float,
+        default=2.0,
+        help="Seconds to sample ambient noise before listening starts.",
+    )
+    parser.add_argument(
+        "--dictionary",
+        help="Path to a custom dictionary mapping domain-specific terminology (term=translation).",
+    )
+    parser.add_argument(
+        "--topic",
+        default="",
+        help="Optional description of the conversation topic to guide translation tone.",
+    )
+    parser.add_argument(
+        "--log-file",
+        default="logfile.txt",
+        help="Path to the file where transcripts and translations are appended.",
+    )
+    return parser
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = build_parser()
+    return parser.parse_args(argv)

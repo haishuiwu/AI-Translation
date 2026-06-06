@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.env
+.env.*
+.venv/
+.pytest_cache/
+.mypy_cache/
+build/
+dist/
+tmp/
+app/**/build/
+app/**/release/
+*.apk
+logfile.txt
+*.log
+*.out.log
+*.err.log

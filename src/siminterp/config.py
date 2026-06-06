@@ -1,0 +1,279 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from dotenv import load_dotenv
+
+from .asr_presets import normalize_asr_preset, preset_values
+from .openai_models import DEFAULT_TTS_MODEL, DEFAULT_TRANSLATION_MODEL
+
+
+@dataclass(slots=True)
+class AppConfig:
+    """Container for user configurable runtime options."""
+
+    api_key: str
+    base_url: Optional[str]
+    input_device_index: Optional[int]
+
+    output_device_index: Optional[int]
+    input_language: str
+    translation_language: str
+    enable_translation: bool
+    enable_subtitle: bool
+    enable_tts: bool
+    audio_capture_mode: str
+    vad_enabled: bool
+    vad_engine: str
+    vad_aggressiveness: int
+    vad_pre_roll_ms: int
+    vad_end_silence_ms: int
+    min_segment_seconds: float
+    max_segment_seconds: float
+    dictionary_path: Optional[Path]
+    topic: str
+    openai_model: str
+    tts_voice: str
+    tts_provider: str
+    tts_model: str
+    asr_provider: str
+    cloud_asr_api_key: Optional[str]
+    cloud_asr_base_url: Optional[str]
+    cloud_asr_model: str
+    dashscope_asr_api_key: Optional[str]
+    dashscope_asr_base_url: str
+    dashscope_asr_model: str
+    transcriber: str
+    whisper_model: str
+    whisper_threads: Optional[int]
+    whisper_device: str
+    whisper_beam_size: int
+    whisper_best_of: int
+    whisper_temperature: float
+    whisper_condition_on_previous_text: bool
+    whisper_internal_vad: bool
+    whisper_initial_prompt: str
+    whisper_prompt_max_chars: int
+    asr_quality_preset: str
+    streaming_asr_enabled: bool
+    partial_window_seconds: float
+    partial_update_interval_ms: int
+    final_merge_window: int
+    chunk_history: int
+    phrase_time_limit: int
+    pause_threshold: float
+    ambient_duration: float
+    tts_speed: float
+    log_file: Path
+    translation_temperature: float
+    subtitle_font_size: int
+    subtitle_max_lines: int
+    subtitle_always_on_top: bool
+    subtitle_bilingual: bool
+    asr_correction_enabled: bool
+    asr_correction_window: int
+    asr_correction_max_revisions: int
+    correction_enabled: bool
+    correction_window: int
+    max_translation_queue: int
+    stop_join_timeout: float
+
+
+def load_environment() -> None:
+    """Load environment variables from .env files if present."""
+
+    load_dotenv(override=False)
+
+
+def build_config(args) -> AppConfig:
+    """Create an :class:`AppConfig` instance from parsed CLI arguments."""
+
+    load_environment()
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise ValueError(
+            "OPENAI_API_KEY environment variable not set. Configure it in your environment or .env file."
+        )
+
+    base_url = getattr(args, "base_url", None) or os.getenv("OPENAI_BASE_URL") or None
+
+    dictionary_path: Optional[Path] = None
+    if getattr(args, "dictionary", None):
+        dictionary_path = Path(args.dictionary).expanduser()
+        if not dictionary_path.exists():
+            raise FileNotFoundError(f"Dictionary file not found: {dictionary_path}")
+
+    log_file = Path(getattr(args, "log_file", "logfile.txt")).expanduser()
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    whisper_threads = getattr(args, "whisper_threads", None)
+    if whisper_threads is not None and whisper_threads <= 0:
+        raise ValueError("--whisper-threads must be a positive integer if provided")
+
+    asr_quality_preset = normalize_asr_preset(
+        getattr(args, "asr_quality_preset", None) or os.getenv("ASR_QUALITY_PRESET")
+    )
+    preset = preset_values(asr_quality_preset)
+
+    whisper_model = getattr(args, "whisper_model", None) or os.getenv("WHISPER_MODEL") or preset.whisper_model
+    whisper_beam_size = max(1, int(getattr(args, "whisper_beam_size", None) or preset.whisper_beam_size))
+    whisper_best_of = max(1, int(getattr(args, "whisper_best_of", None) or preset.whisper_best_of))
+    whisper_temperature = max(0.0, float(getattr(args, "whisper_temperature", 0.0)))
+    whisper_prompt_max_chars = max(0, int(getattr(args, "whisper_prompt_max_chars", 600)))
+    audio_capture_mode = getattr(args, "audio_capture_mode", "legacy")
+    vad_enabled = bool(getattr(args, "vad_enabled", False) or audio_capture_mode == "vad")
+    if vad_enabled:
+        audio_capture_mode = "vad"
+    vad_aggressiveness = max(0, min(3, int(getattr(args, "vad_aggressiveness", 2))))
+    vad_pre_roll_ms = max(0, int(getattr(args, "vad_pre_roll_ms", 300)))
+    vad_end_silence_ms = max(100, int(getattr(args, "vad_end_silence_ms", 700)))
+    min_segment_seconds = max(0.1, float(getattr(args, "min_segment_seconds", 0.5)))
+    max_segment_seconds = max(
+        min_segment_seconds,
+        float(getattr(args, "max_segment_seconds", 10.0)),
+    )
+    whisper_internal_vad_arg = getattr(args, "whisper_internal_vad", None)
+    if whisper_internal_vad_arg is None:
+        whisper_internal_vad = not vad_enabled
+    else:
+        whisper_internal_vad = bool(whisper_internal_vad_arg)
+    streaming_asr_enabled = bool(getattr(args, "streaming_asr_enabled", True))
+    if audio_capture_mode != "vad":
+        streaming_asr_enabled = False
+    partial_window_seconds = max(
+        1.0,
+        float(getattr(args, "partial_window_seconds", None) or preset.partial_window_seconds),
+    )
+    partial_update_interval_ms = max(
+        200,
+        int(getattr(args, "partial_update_interval_ms", None) or preset.partial_update_interval_ms),
+    )
+    final_merge_window = max(1, min(5, int(getattr(args, "final_merge_window", 3))))
+
+    chunk_history = max(1, getattr(args, "history", 10))
+    subtitle_font_size = max(12, min(36, int(getattr(args, "subtitle_font_size", 20))))
+    subtitle_max_lines = max(3, min(6, int(getattr(args, "subtitle_max_lines", 4))))
+    asr_correction_window = max(1, min(3, int(getattr(args, "asr_correction_window", 3))))
+    asr_correction_max_revisions = max(1, int(getattr(args, "asr_correction_max_revisions", 2)))
+    correction_window = max(1, min(3, int(getattr(args, "correction_window", 3))))
+    max_translation_queue = max(1, int(getattr(args, "max_translation_queue", 3)))
+    stop_join_timeout = max(0.2, float(getattr(args, "stop_join_timeout", 0.8)))
+
+    # Priority: CLI args > Environment variables > Default values
+    openai_model = (
+        getattr(args, "model", None)
+        or os.getenv("OPENAI_TRANSLATION_MODEL")
+        or DEFAULT_TRANSLATION_MODEL
+    )
+    tts_model = (
+        getattr(args, "tts_model", None)
+        or os.getenv("OPENAI_TTS_MODEL")
+        or DEFAULT_TTS_MODEL
+    )
+    asr_provider = (
+        getattr(args, "asr_provider", None)
+        or os.getenv("ASR_PROVIDER")
+        or "local_faster_whisper"
+    )
+    cloud_asr_api_key = getattr(args, "cloud_asr_api_key", None) or os.getenv("CLOUD_ASR_API_KEY")
+    cloud_asr_base_url = (
+        getattr(args, "cloud_asr_base_url", None)
+        or os.getenv("CLOUD_ASR_BASE_URL")
+        or None
+    )
+    cloud_asr_model = (
+        getattr(args, "cloud_asr_model", None)
+        or os.getenv("CLOUD_ASR_MODEL")
+        or "whisper-1"
+    )
+    dashscope_asr_api_key = (
+        getattr(args, "dashscope_asr_api_key", None)
+        or os.getenv("DASHSCOPE_ASR_API_KEY")
+    )
+    dashscope_asr_base_url = (
+        getattr(args, "dashscope_asr_base_url", None)
+        or os.getenv("DASHSCOPE_ASR_BASE_URL")
+        or "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+    )
+    dashscope_asr_model = (
+        getattr(args, "dashscope_asr_model", None)
+        or os.getenv("DASHSCOPE_ASR_MODEL")
+        or "qwen3-asr-flash-realtime"
+    )
+    if asr_provider == "dashscope_realtime":
+        audio_capture_mode = "vad"
+        vad_enabled = True
+        streaming_asr_enabled = True
+        whisper_internal_vad = False
+
+    return AppConfig(
+        api_key=api_key,
+        base_url=base_url,
+        input_device_index=getattr(args, "input_device", None),
+        output_device_index=getattr(args, "output_device", None),
+        input_language=getattr(args, "input_language", "en"),
+        translation_language=getattr(args, "target_language", "zh"),
+        enable_translation=bool(getattr(args, "translate", False) or getattr(args, "gui", False)),
+        enable_subtitle=bool(getattr(args, "enable_subtitle", True)),
+        enable_tts=bool(getattr(args, "tts", False)),
+        audio_capture_mode=audio_capture_mode,
+        vad_enabled=vad_enabled,
+        vad_engine=getattr(args, "vad_engine", "energy"),
+        vad_aggressiveness=vad_aggressiveness,
+        vad_pre_roll_ms=vad_pre_roll_ms,
+        vad_end_silence_ms=vad_end_silence_ms,
+        min_segment_seconds=min_segment_seconds,
+        max_segment_seconds=max_segment_seconds,
+        dictionary_path=dictionary_path,
+        topic=getattr(args, "topic", ""),
+        openai_model=openai_model,
+        tts_voice=getattr(args, "voice", "alloy"),
+        tts_provider=getattr(args, "tts_provider", "openai"),
+        tts_model=tts_model,
+        asr_provider=asr_provider,
+        cloud_asr_api_key=cloud_asr_api_key,
+        cloud_asr_base_url=cloud_asr_base_url,
+        cloud_asr_model=cloud_asr_model,
+        dashscope_asr_api_key=dashscope_asr_api_key,
+        dashscope_asr_base_url=dashscope_asr_base_url,
+        dashscope_asr_model=dashscope_asr_model,
+        transcriber=getattr(args, "transcriber", "faster-whisper"),
+        whisper_model=whisper_model,
+        whisper_threads=whisper_threads,
+        whisper_device=getattr(args, "whisper_device", "auto"),
+        whisper_beam_size=whisper_beam_size,
+        whisper_best_of=whisper_best_of,
+        whisper_temperature=whisper_temperature,
+        whisper_condition_on_previous_text=bool(
+            getattr(args, "whisper_condition_on_previous_text", True)
+        ),
+        whisper_internal_vad=whisper_internal_vad,
+        whisper_initial_prompt=getattr(args, "whisper_initial_prompt", ""),
+        whisper_prompt_max_chars=whisper_prompt_max_chars,
+        asr_quality_preset=asr_quality_preset,
+        streaming_asr_enabled=streaming_asr_enabled,
+        partial_window_seconds=partial_window_seconds,
+        partial_update_interval_ms=partial_update_interval_ms,
+        final_merge_window=final_merge_window,
+        chunk_history=chunk_history,
+        phrase_time_limit=max(1, int(getattr(args, "phrase_time_limit", 8))),
+        pause_threshold=max(0.1, float(getattr(args, "pause_threshold", 0.8))),
+        ambient_duration=max(0.0, float(getattr(args, "ambient_duration", 2.0))),
+        tts_speed=max(0.25, float(getattr(args, "tts_speed", 1.0))),
+        log_file=log_file,
+        translation_temperature=float(getattr(args, "temperature", 0.0)),
+        subtitle_font_size=subtitle_font_size,
+        subtitle_max_lines=subtitle_max_lines,
+        subtitle_always_on_top=bool(getattr(args, "subtitle_always_on_top", True)),
+        subtitle_bilingual=bool(getattr(args, "subtitle_bilingual", False)),
+        asr_correction_enabled=bool(getattr(args, "asr_correction_enabled", True)),
+        asr_correction_window=asr_correction_window,
+        asr_correction_max_revisions=asr_correction_max_revisions,
+        correction_enabled=bool(getattr(args, "correction_enabled", True)),
+        correction_window=correction_window,
+        max_translation_queue=max_translation_queue,
+        stop_join_timeout=stop_join_timeout,
+    )

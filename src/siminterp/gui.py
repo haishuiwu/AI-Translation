@@ -1,0 +1,2469 @@
+import tkinter as tk
+from tkinter import ttk, scrolledtext, messagebox
+import threading
+import os
+from typing import Optional
+
+from openai import OpenAI
+from dotenv import load_dotenv
+
+from .config import AppConfig
+from .audio.devices import enumerate_devices
+from .audio.metrics import AudioMetrics, PipelineMetrics
+from .asr_presets import ASR_QUALITY_PRESETS, preset_values
+from .pipeline import InterpretationPipeline
+from .logging_utils import RichLogger
+from .transcription.engines import create_transcriber
+from .dictionary import build_asr_initial_prompt, load_dictionary, source_terms
+from .openai_models import TRANSLATION_MODELS
+from .subtitles import SubtitleBuffer
+from .subtitle_window import SubtitleWindow
+from .__main__ import build_translator
+
+WHISPER_MODEL_OPTIONS = ("tiny", "base.en", "small", "medium")
+ASR_PROVIDER_OPTIONS = ("local_faster_whisper", "cloud_openai", "dashscope_realtime")
+
+
+class GuiLogger(RichLogger):
+    def __init__(
+        self,
+        log_file,
+        log_widget,
+        subtitle_callback,
+        status_callback,
+        audio_metrics_callback,
+        pipeline_metrics_callback,
+    ):
+        super().__init__(log_file)
+        self.log_widget = log_widget
+        self.subtitle_callback = subtitle_callback
+        self.status_callback = status_callback
+        self.audio_metrics_callback = audio_metrics_callback
+        self.pipeline_metrics_callback = pipeline_metrics_callback
+        self.last_transcript = ""
+
+    def log_text(self, message: str) -> None:
+        super().log_text(message)
+        self._append_text(self.log_widget, message + "\n")
+
+    def log_transcript(self, text: str) -> None:
+        super().log_text(text)
+        self.last_transcript = text
+        self.status_callback("已识别原文，等待翻译...")
+        self._append_text(self.log_widget, f"原文: {text}\n")
+
+    def log_translation(self, *args, **kwargs) -> None:
+        translated = kwargs.get("translated_text")
+        source_text = kwargs.get("source_text", self.last_transcript)
+        segment_id = kwargs.get("segment_id", "")
+        status = kwargs.get("status", "translated")
+        if translated is None and args:
+            translated = args[0]
+        translated = str(translated or "")
+        super().log_text(f"Translated: {translated}")
+        action = "update" if status in {"partial", "final", "revised"} and segment_id else "append"
+        self.subtitle_callback(action, segment_id, source_text, translated, status)
+        if status == "partial":
+            self.status_callback("临时字幕已更新")
+        elif status == "final":
+            self.status_callback("最终字幕已更新")
+        else:
+            self.status_callback("中文字幕已更新")
+        self._append_text(self.log_widget, f"译文: {translated}\n")
+
+    def log_revision(self, *, segment_id: str, source_text: str, translated_text: str, status: str) -> None:
+        super().log_text(f"Revised: {translated_text}")
+        self.subtitle_callback("update", segment_id, source_text, translated_text, status)
+        self.status_callback("最近字幕已自动修正")
+        self._append_text(self.log_widget, f"修正: {translated_text}\n")
+
+    def log_queue_status(self, message: str) -> None:
+        super().log_panel(message, "QUEUE", "yellow")
+        self.status_callback("翻译队列积压，已丢弃过旧片段")
+        self._append_text(self.log_widget, f"[QUEUE] {message}\n")
+
+    def log_audio_metrics(self, metrics: AudioMetrics) -> None:
+        self.audio_metrics_callback(metrics)
+
+    def log_pipeline_metrics(self, metrics: PipelineMetrics) -> None:
+        self.pipeline_metrics_callback(metrics)
+
+    def log_panel(self, message: str, title: str, style: str) -> None:
+        super().log_panel(message, title, style)
+        if title == "ERROR":
+            self.status_callback(f"错误：{message}")
+        elif title == "CORRECTION":
+            self.status_callback("修正跳过，主字幕流程继续")
+        elif title == "ASR":
+            self.status_callback("识别纠错跳过，主字幕流程继续")
+        elif title == "ACTION":
+            self.status_callback(message)
+        self._append_text(self.log_widget, f"[{title}] {message}\n")
+    
+    def _append_text(self, widget, text):
+        def _update():
+            current = widget.get("1.0", tk.END).strip()
+            if current in {
+                "识别的原文、日志信息将显示在这里...",
+                "翻译结果将实时显示在这里...",
+            }:
+                widget.delete("1.0", tk.END)
+            widget.insert(tk.END, text)
+            widget.see(tk.END)
+        widget.after(0, _update)
+
+class SimInterpGUI:
+    def __init__(self, root: tk.Tk, config: AppConfig):
+        self.root = root
+        self.root.title("AI 同声传译助手")
+        self.root.geometry("1280x820")
+        self.root.minsize(1080, 720)
+        self.root.configure(bg="#f6f8fb")
+        self.config = config
+        self.pipeline: Optional[InterpretationPipeline] = None
+        self.is_paused = False
+        self.status_var = tk.StringVar(value="就绪")
+        self.audio_level_var = tk.StringVar(value="音量：等待输入")
+        self.speech_state_var = tk.StringVar(value="人声：等待检测")
+        self.segment_state_var = tk.StringVar(value="片段：0.0s")
+        self.latency_state_var = tk.StringVar(value="耗时：等待数据")
+        self.queue_state_var = tk.StringVar(value="队列：0 / 0 / 0")
+        self.asr_mode_var = tk.StringVar(value="ASR：等待启动")
+        self.subtitle_buffer = SubtitleBuffer(max_lines=self.config.subtitle_max_lines)
+        self.subtitle_window = SubtitleWindow(
+            root=self.root,
+            buffer=self.subtitle_buffer,
+            font_size=self.config.subtitle_font_size,
+            always_on_top=self.config.subtitle_always_on_top,
+            show_source=self.config.subtitle_bilingual,
+        )
+        
+        self.input_devices, _ = enumerate_devices()
+        self._configure_styles()
+
+        header = tk.Frame(self.root, bg="#f8fafc", height=74, bd=0, highlightthickness=1, highlightbackground="#e5e7eb")
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        tk.Label(
+            header,
+            text="AI 同声传译助手",
+            bg="#f8fafc",
+            fg="#111827",
+            font=("", 13, "bold"),
+        ).pack(side=tk.LEFT, padx=(28, 22), pady=(18, 0), anchor="n")
+
+        # Setup Notebook (Tabs)
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(expand=True, fill='both')
+        
+        self.main_tab = ttk.Frame(self.notebook, style="App.TFrame")
+        self.settings_tab = ttk.Frame(self.notebook, style="App.TFrame")
+        
+        self.notebook.add(self.main_tab, text='  主界面  ')
+        self.notebook.add(self.settings_tab, text='  设置  ')
+        
+        self._create_runtime_tab()
+        self._create_settings_tab_v2()
+
+    def _configure_styles(self):
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        style.configure("App.TFrame", background="#f6f8fb")
+        style.configure("Panel.TFrame", background="#ffffff")
+        style.configure("Muted.TFrame", background="#f8fafc")
+        style.configure("TLabel", background="#f6f8fb", foreground="#111827", font=("", 10))
+        style.configure("Panel.TLabel", background="#ffffff", foreground="#111827", font=("", 10))
+        style.configure("Title.TLabel", background="#f6f8fb", foreground="#111827", font=("", 18, "bold"))
+        style.configure("Section.TLabel", background="#ffffff", foreground="#374151", font=("", 10, "bold"))
+        style.configure("Muted.TLabel", background="#ffffff", foreground="#6b7280", font=("", 9))
+        style.configure("Status.TLabel", background="#eff6ff", foreground="#1e40af", font=("", 10))
+        style.configure("TNotebook", background="#f6f8fb", borderwidth=0, tabmargins=(24, 0, 0, 0))
+        style.configure("TNotebook.Tab", padding=(22, 12), font=("", 10, "bold"), background="#f8fafc", foreground="#334155", borderwidth=0)
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", "#eef4ff"), ("active", "#f1f5f9")],
+            foreground=[("selected", "#2563eb"), ("active", "#1e40af")],
+        )
+        style.configure("TCombobox", padding=4)
+        style.configure("Primary.TButton", padding=(14, 8), font=("", 10, "bold"))
+        style.configure("Secondary.TButton", padding=(12, 8), font=("", 10))
+
+    def _create_runtime_tab(self):
+        surface = tk.Frame(self.main_tab, bg="#f6f8fb")
+        surface.pack(fill="both", expand=True)
+        surface.grid_columnconfigure(0, weight=1)
+        surface.grid_rowconfigure(0, weight=1)
+
+        body = tk.Frame(surface, bg="#f6f8fb")
+        body.grid(row=0, column=0, sticky="nsew", padx=20, pady=(18, 12))
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(0, weight=3)
+        body.grid_rowconfigure(1, weight=2)
+
+        def card(parent, row_index, title, accent):
+            frame = tk.Frame(parent, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0")
+            frame.grid(row=row_index, column=0, sticky="nsew", pady=(0, 16) if row_index == 0 else (0, 0))
+            frame.grid_columnconfigure(0, weight=1)
+            frame.grid_rowconfigure(1, weight=1)
+
+            header = tk.Frame(frame, bg="#ffffff")
+            header.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 10))
+            header.grid_columnconfigure(1, weight=1)
+            tk.Label(
+                header,
+                text=accent,
+                bg="#ffffff",
+                fg="#2563eb",
+                font=("", 12, "bold"),
+                width=2,
+            ).grid(row=0, column=0, sticky="w")
+            tk.Label(
+                header,
+                text=title,
+                bg="#ffffff",
+                fg="#0f172a",
+                font=("", 12, "bold"),
+            ).grid(row=0, column=1, sticky="w", padx=(6, 0))
+            return frame, header
+
+        subtitle_card, subtitle_header = card(body, 0, "中文字幕", "A")
+        tk.Button(
+            subtitle_header,
+            text="清空",
+            command=self.clear_subtitles,
+            bg="#ffffff",
+            fg="#475569",
+            activebackground="#f1f5f9",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=2, sticky="e", padx=(0, 4))
+        tk.Button(
+            subtitle_header,
+            text="复制",
+            command=self.copy_subtitles,
+            bg="#ffffff",
+            fg="#475569",
+            activebackground="#f1f5f9",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=3, sticky="e")
+
+        self.subtitle_area = scrolledtext.ScrolledText(
+            subtitle_card,
+            wrap="word",
+            relief="flat",
+            borderwidth=0,
+            font=("", 22),
+            bg="#0f172a",
+            fg="#f8fafc",
+            insertbackground="#f8fafc",
+            padx=24,
+            pady=20,
+        )
+        self.subtitle_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
+        self.subtitle_area.tag_configure("placeholder", foreground="#94a3b8")
+        self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
+
+        log_card, log_header = card(body, 1, "原文 / 日志", "L")
+        tk.Button(
+            log_header,
+            text="清空",
+            command=self.clear_logs,
+            bg="#ffffff",
+            fg="#475569",
+            activebackground="#f1f5f9",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=2, sticky="e", padx=(0, 4))
+        tk.Button(
+            log_header,
+            text="复制",
+            command=self.copy_logs,
+            bg="#ffffff",
+            fg="#475569",
+            activebackground="#f1f5f9",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=3, sticky="e")
+
+        self.log_area = scrolledtext.ScrolledText(
+            log_card,
+            wrap="word",
+            relief="flat",
+            borderwidth=0,
+            font=("", 10),
+            bg="#f8fafc",
+            fg="#334155",
+            insertbackground="#334155",
+            padx=16,
+            pady=14,
+        )
+        self.log_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
+        self.log_area.tag_configure("placeholder", foreground="#94a3b8")
+        self.log_area.insert(tk.END, "识别的原文、日志信息将显示在这里...", "placeholder")
+
+        bottom = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0", height=86)
+        bottom.grid(row=1, column=0, sticky="ew")
+        bottom.grid_columnconfigure(2, weight=1)
+        bottom.grid_propagate(False)
+
+        status_chip = tk.Frame(bottom, bg="#ecfdf5")
+        status_chip.grid(row=0, column=0, padx=(22, 10), pady=18, sticky="w")
+        tk.Label(status_chip, text="●", bg="#ecfdf5", fg="#22c55e", font=("", 10, "bold")).pack(
+            side=tk.LEFT, padx=(8, 4)
+        )
+        self.status_label = tk.Label(
+            status_chip,
+            textvariable=self.status_var,
+            bg="#ecfdf5",
+            fg="#334155",
+            font=("", 9, "bold"),
+            padx=8,
+            pady=5,
+        )
+        self.status_label.pack(side=tk.LEFT)
+
+        tk.Label(
+            bottom,
+            text="设备已连接" if self.input_devices else "未检测到输入设备",
+            bg="#f1f5f9",
+            fg="#475569",
+            font=("", 9, "bold"),
+            padx=14,
+            pady=7,
+        ).grid(row=0, column=1, pady=18, sticky="w")
+
+        metrics = tk.Frame(bottom, bg="#ffffff")
+        metrics.grid(row=0, column=2, sticky="ew", padx=(12, 12), pady=11)
+        metrics.grid_columnconfigure(0, weight=1)
+        metrics.grid_columnconfigure(1, weight=1)
+        for index, variable in enumerate(
+            (
+                self.audio_level_var,
+                self.speech_state_var,
+                self.segment_state_var,
+                self.latency_state_var,
+                self.queue_state_var,
+                self.asr_mode_var,
+            )
+        ):
+            tk.Label(
+                metrics,
+                textvariable=variable,
+                bg="#ffffff",
+                fg="#475569",
+                font=("", 8),
+                anchor="w",
+                justify="left",
+                wraplength=260,
+            ).grid(row=index // 2, column=index % 2, sticky="ew", padx=(0, 10), pady=1)
+
+        actions = tk.Frame(bottom, bg="#ffffff")
+        actions.grid(row=0, column=3, padx=22, pady=12, sticky="e")
+
+        self.subtitle_window_btn = tk.Button(
+            actions,
+            text="字幕窗",
+            command=self.open_subtitle_window,
+            bg="#ffffff",
+            fg="#334155",
+            activebackground="#f1f5f9",
+            relief="solid",
+            bd=1,
+            padx=12,
+            pady=8,
+        )
+        self.subtitle_window_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.clear_subtitles_btn = tk.Button(
+            actions,
+            text="清空",
+            command=self.clear_subtitles,
+            bg="#ffffff",
+            fg="#334155",
+            activebackground="#f1f5f9",
+            relief="solid",
+            bd=1,
+            padx=12,
+            pady=8,
+        )
+        self.clear_subtitles_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.start_btn = tk.Button(
+            actions,
+            text="开始收音",
+            command=self.start_listening,
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=18,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.start_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.pause_btn = tk.Button(
+            actions,
+            text="暂停",
+            command=self.toggle_pause,
+            state=tk.DISABLED,
+            bg="#e5e7eb",
+            fg="#64748b",
+            disabledforeground="#94a3b8",
+            activebackground="#dbe3ef",
+            activeforeground="#334155",
+            relief="flat",
+            padx=18,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.pause_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.stop_btn = tk.Button(
+            actions,
+            text="停止",
+            command=self.stop_listening,
+            state=tk.DISABLED,
+            bg="#e5e7eb",
+            fg="#64748b",
+            disabledforeground="#94a3b8",
+            activebackground="#dbe3ef",
+            activeforeground="#334155",
+            relief="flat",
+            padx=18,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.stop_btn.pack(side=tk.LEFT)
+
+    def _create_settings_tab_v2(self):
+        surface = tk.Frame(self.settings_tab, bg="#f6f8fb")
+        surface.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(surface, bg="#f6f8fb", bd=0, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(surface, orient="vertical", command=canvas.yview)
+        content = tk.Frame(canvas, bg="#f6f8fb")
+        content_window = canvas.create_window((0, 0), window=content, anchor="nw")
+
+        def update_scroll_region(_event):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def update_content_width(event):
+            canvas.itemconfigure(content_window, width=event.width)
+
+        content.bind("<Configure>", update_scroll_region)
+        canvas.bind("<Configure>", update_content_width)
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        def on_mousewheel(event):
+            if self.notebook.select() != str(self.settings_tab):
+                return
+            steps = max(1, abs(event.delta) // 120)
+            direction = -1 if event.delta > 0 else 1
+            canvas.yview_scroll(direction * steps, "units")
+
+        def on_scroll_up(_event):
+            if self.notebook.select() == str(self.settings_tab):
+                canvas.yview_scroll(-1, "units")
+
+        def on_scroll_down(_event):
+            if self.notebook.select() == str(self.settings_tab):
+                canvas.yview_scroll(1, "units")
+
+        canvas.bind_all("<MouseWheel>", on_mousewheel)
+        canvas.bind_all("<Button-4>", on_scroll_up)
+        canvas.bind_all("<Button-5>", on_scroll_down)
+
+        canvas.pack(side=tk.LEFT, fill="both", expand=True, padx=(20, 0), pady=18)
+        scrollbar.pack(side=tk.RIGHT, fill="y", padx=(8, 20), pady=18)
+
+        content.grid_columnconfigure(0, weight=1, uniform="settings")
+        content.grid_columnconfigure(1, weight=1, uniform="settings")
+
+        def create_card(title, accent="#2563eb"):
+            frame = tk.Frame(content, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0")
+            frame.grid_columnconfigure(1, weight=1)
+            tk.Label(
+                frame,
+                text=title,
+                bg="#ffffff",
+                fg=accent,
+                font=("", 12, "bold"),
+                anchor="w",
+            ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=18, pady=(16, 10))
+            return frame, {"value": 1}
+
+        def entry(parent, variable):
+            return tk.Entry(
+                parent,
+                textvariable=variable,
+                relief="solid",
+                bd=1,
+                highlightthickness=1,
+                highlightbackground="#dbe3ef",
+                highlightcolor="#2563eb",
+                bg="#ffffff",
+                fg="#0f172a",
+                insertbackground="#0f172a",
+                font=("", 10),
+            )
+
+        def combo(parent, variable, values, readonly=False):
+            return ttk.Combobox(
+                parent,
+                textvariable=variable,
+                state="readonly" if readonly else tk.NORMAL,
+                values=values,
+                font=("", 10),
+            )
+
+        def check(parent, text, variable):
+            return tk.Checkbutton(
+                parent,
+                text=text,
+                variable=variable,
+                bg="#ffffff",
+                fg="#334155",
+                activebackground="#ffffff",
+                selectcolor="#ffffff",
+                anchor="w",
+                font=("", 9, "bold"),
+            )
+
+        def add_field(parent, row, label_text, widget):
+            tk.Label(
+                parent,
+                text=label_text,
+                bg="#ffffff",
+                fg="#334155",
+                font=("", 9, "bold"),
+                anchor="w",
+            ).grid(row=row["value"], column=0, sticky="w", padx=(18, 14), pady=5)
+            widget.grid(row=row["value"], column=1, sticky="ew", padx=(0, 18), pady=5)
+            row["value"] += 1
+
+        def add_check(parent, row, widget):
+            widget.grid(row=row["value"], column=0, columnspan=2, sticky="w", padx=18, pady=6)
+            row["value"] += 1
+
+        device_card, device_row = create_card("设备设置")
+        device_card.grid(row=0, column=0, sticky="new", padx=(0, 8), pady=(0, 16))
+
+        self.input_device_var = tk.StringVar()
+        self.input_combo = combo(
+            device_card,
+            self.input_device_var,
+            [f"{d.index}: {d.name}" for d in self.input_devices],
+            True,
+        )
+        if self.config.input_device_index is not None:
+            for val in self.input_combo["values"]:
+                if val.startswith(f"{self.config.input_device_index}:"):
+                    self.input_combo.set(val)
+                    break
+        if not self.input_combo.get() and self.input_devices:
+            self.input_combo.current(0)
+        add_field(device_card, device_row, "输入设备", self.input_combo)
+
+        language_card, language_row = create_card("语言与模型")
+        language_card.grid(row=0, column=1, sticky="new", padx=(8, 0), pady=(0, 16))
+
+        self.input_lang_var = tk.StringVar(value=self.config.input_language)
+        self.input_lang_combo = combo(language_card, self.input_lang_var, ["en", "zh", "fr", "es", "de", "ja", "ko"])
+        add_field(language_card, language_row, "输入语言", self.input_lang_combo)
+
+        self.target_lang_var = tk.StringVar(value=self.config.translation_language)
+        self.target_lang_combo = combo(
+            language_card,
+            self.target_lang_var,
+            ["en", "zh", "fr", "es", "de", "ja", "ko"],
+        )
+        add_field(language_card, language_row, "目标语言", self.target_lang_combo)
+
+        self.asr_provider_var = tk.StringVar(value=self.config.asr_provider)
+        self.asr_provider_combo = combo(language_card, self.asr_provider_var, ASR_PROVIDER_OPTIONS, True)
+        add_field(language_card, language_row, "ASR Provider", self.asr_provider_combo)
+
+        self.whisper_model_var = tk.StringVar(value=self.config.whisper_model)
+        self.whisper_model_combo = combo(language_card, self.whisper_model_var, WHISPER_MODEL_OPTIONS)
+        add_field(language_card, language_row, "识别模型", self.whisper_model_combo)
+
+        cloud_model_value = (
+            self.config.dashscope_asr_model
+            if self.config.asr_provider == "dashscope_realtime"
+            else self.config.cloud_asr_model
+        )
+        self.cloud_asr_model_var = tk.StringVar(value=cloud_model_value)
+        self.cloud_asr_model_entry = entry(language_card, self.cloud_asr_model_var)
+        add_field(language_card, language_row, "云端ASR模型", self.cloud_asr_model_entry)
+
+        cloud_base_url_value = (
+            self.config.dashscope_asr_base_url
+            if self.config.asr_provider == "dashscope_realtime"
+            else self.config.cloud_asr_base_url or ""
+        )
+        self.cloud_asr_base_url_var = tk.StringVar(value=cloud_base_url_value)
+        self.cloud_asr_base_url_entry = entry(language_card, self.cloud_asr_base_url_var)
+        add_field(language_card, language_row, "云端ASR地址", self.cloud_asr_base_url_entry)
+
+        self.translation_model_var = tk.StringVar(value=self.config.openai_model)
+        self.translation_model_combo = combo(language_card, self.translation_model_var, list(TRANSLATION_MODELS))
+        add_field(language_card, language_row, "翻译模型", self.translation_model_combo)
+
+        self.topic_var = tk.StringVar(value=self.config.topic)
+        self.topic_entry = entry(language_card, self.topic_var)
+        add_field(language_card, language_row, "主题提示", self.topic_entry)
+
+        self.whisper_initial_prompt_var = tk.StringVar(value=self.config.whisper_initial_prompt)
+        self.whisper_initial_prompt_entry = entry(language_card, self.whisper_initial_prompt_var)
+        add_field(language_card, language_row, "识别提示", self.whisper_initial_prompt_entry)
+
+        asr_card, asr_row = create_card("识别参数", "#7c3aed")
+        asr_card.grid(row=1, column=0, sticky="new", padx=(0, 8), pady=(0, 16))
+
+        self.asr_quality_preset_var = tk.StringVar(value=self.config.asr_quality_preset)
+        self.asr_quality_preset_combo = combo(asr_card, self.asr_quality_preset_var, ASR_QUALITY_PRESETS, True)
+        self.asr_quality_preset_combo.bind("<<ComboboxSelected>>", self._on_asr_preset_selected)
+        add_field(asr_card, asr_row, "ASR 预设", self.asr_quality_preset_combo)
+
+        self.pause_threshold_var = tk.StringVar(value=str(self.config.pause_threshold))
+        self.pause_threshold_entry = entry(asr_card, self.pause_threshold_var)
+        add_field(asr_card, asr_row, "停顿阈值 (秒)", self.pause_threshold_entry)
+
+        self.device_var = tk.StringVar(value=self.config.whisper_device)
+        self.device_combo = combo(asr_card, self.device_var, ["auto", "cpu", "cuda"], True)
+        add_field(asr_card, asr_row, "推理设备", self.device_combo)
+
+        self.whisper_beam_size_var = tk.StringVar(value=str(self.config.whisper_beam_size))
+        self.whisper_beam_size_entry = entry(asr_card, self.whisper_beam_size_var)
+        add_field(asr_card, asr_row, "Beam Size", self.whisper_beam_size_entry)
+
+        self.whisper_best_of_var = tk.StringVar(value=str(self.config.whisper_best_of))
+        self.whisper_best_of_entry = entry(asr_card, self.whisper_best_of_var)
+        add_field(asr_card, asr_row, "Best Of", self.whisper_best_of_entry)
+
+        self.whisper_temperature_var = tk.StringVar(value=str(self.config.whisper_temperature))
+        self.whisper_temperature_entry = entry(asr_card, self.whisper_temperature_var)
+        add_field(asr_card, asr_row, "识别温度", self.whisper_temperature_entry)
+
+        self.whisper_prompt_max_chars_var = tk.StringVar(value=str(self.config.whisper_prompt_max_chars))
+        self.whisper_prompt_max_chars_entry = entry(asr_card, self.whisper_prompt_max_chars_var)
+        add_field(asr_card, asr_row, "提示长度", self.whisper_prompt_max_chars_entry)
+
+        self.whisper_context_var = tk.BooleanVar(value=self.config.whisper_condition_on_previous_text)
+        self.whisper_context_check = check(asr_card, "上下文记忆", self.whisper_context_var)
+        add_check(asr_card, asr_row, self.whisper_context_check)
+
+        self.whisper_internal_vad_var = tk.BooleanVar(value=self.config.whisper_internal_vad)
+        self.whisper_internal_vad_check = check(asr_card, "内部 VAD", self.whisper_internal_vad_var)
+        add_check(asr_card, asr_row, self.whisper_internal_vad_check)
+
+        self.streaming_asr_var = tk.BooleanVar(value=self.config.streaming_asr_enabled)
+        self.streaming_asr_check = check(asr_card, "准流式识别", self.streaming_asr_var)
+        add_check(asr_card, asr_row, self.streaming_asr_check)
+
+        self.partial_window_seconds_var = tk.StringVar(value=str(self.config.partial_window_seconds))
+        self.partial_window_seconds_entry = entry(asr_card, self.partial_window_seconds_var)
+        add_field(asr_card, asr_row, "临时窗口(s)", self.partial_window_seconds_entry)
+
+        self.partial_update_interval_ms_var = tk.StringVar(value=str(self.config.partial_update_interval_ms))
+        self.partial_update_interval_ms_entry = entry(asr_card, self.partial_update_interval_ms_var)
+        add_field(asr_card, asr_row, "临时刷新(ms)", self.partial_update_interval_ms_entry)
+
+        self.final_merge_window_var = tk.StringVar(value=str(self.config.final_merge_window))
+        self.final_merge_window_entry = entry(asr_card, self.final_merge_window_var)
+        add_field(asr_card, asr_row, "合并窗口", self.final_merge_window_entry)
+
+        vad_card, vad_row = create_card("VAD 切段", "#0f766e")
+        vad_card.grid(row=1, column=1, sticky="new", padx=(8, 0), pady=(0, 16))
+
+        self.capture_mode_var = tk.StringVar(value="vad" if self.config.vad_enabled else self.config.audio_capture_mode)
+        self.capture_mode_combo = combo(vad_card, self.capture_mode_var, ["legacy", "vad"], True)
+        add_field(vad_card, vad_row, "采集模式", self.capture_mode_combo)
+
+        self.vad_engine_var = tk.StringVar(value=self.config.vad_engine)
+        self.vad_engine_combo = combo(vad_card, self.vad_engine_var, ["energy", "webrtcvad"], True)
+        add_field(vad_card, vad_row, "VAD 引擎", self.vad_engine_combo)
+
+        self.vad_aggressiveness_var = tk.StringVar(value=str(self.config.vad_aggressiveness))
+        self.vad_aggressiveness_entry = entry(vad_card, self.vad_aggressiveness_var)
+        add_field(vad_card, vad_row, "VAD 级别", self.vad_aggressiveness_entry)
+
+        self.vad_pre_roll_ms_var = tk.StringVar(value=str(self.config.vad_pre_roll_ms))
+        self.vad_pre_roll_ms_entry = entry(vad_card, self.vad_pre_roll_ms_var)
+        add_field(vad_card, vad_row, "预录(ms)", self.vad_pre_roll_ms_entry)
+
+        self.vad_end_silence_ms_var = tk.StringVar(value=str(self.config.vad_end_silence_ms))
+        self.vad_end_silence_ms_entry = entry(vad_card, self.vad_end_silence_ms_var)
+        add_field(vad_card, vad_row, "静音(ms)", self.vad_end_silence_ms_entry)
+
+        self.min_segment_seconds_var = tk.StringVar(value=str(self.config.min_segment_seconds))
+        self.min_segment_seconds_entry = entry(vad_card, self.min_segment_seconds_var)
+        add_field(vad_card, vad_row, "最短片段(s)", self.min_segment_seconds_entry)
+
+        self.max_segment_seconds_var = tk.StringVar(value=str(self.config.max_segment_seconds))
+        self.max_segment_seconds_entry = entry(vad_card, self.max_segment_seconds_var)
+        add_field(vad_card, vad_row, "最长片段(s)", self.max_segment_seconds_entry)
+
+        correction_card, correction_row = create_card("修正能力", "#b45309")
+        correction_card.grid(row=2, column=0, sticky="new", padx=(0, 8), pady=(0, 16))
+
+        self.asr_correction_var = tk.BooleanVar(value=self.config.asr_correction_enabled)
+        self.asr_correction_check = check(correction_card, "识别纠错", self.asr_correction_var)
+        add_check(correction_card, correction_row, self.asr_correction_check)
+
+        self.asr_correction_window_var = tk.StringVar(value=str(self.config.asr_correction_window))
+        self.asr_correction_window_combo = combo(correction_card, self.asr_correction_window_var, ["1", "2", "3"], True)
+        add_field(correction_card, correction_row, "识别纠错窗", self.asr_correction_window_combo)
+
+        self.asr_correction_max_revisions_var = tk.StringVar(value=str(self.config.asr_correction_max_revisions))
+        self.asr_correction_max_revisions_entry = entry(correction_card, self.asr_correction_max_revisions_var)
+        add_field(correction_card, correction_row, "原文修正数", self.asr_correction_max_revisions_entry)
+
+        subtitle_card, subtitle_row = create_card("字幕设置")
+        subtitle_card.grid(row=2, column=1, sticky="new", padx=(8, 0), pady=(0, 16))
+
+        self.subtitle_font_size_var = tk.StringVar(value=str(self.config.subtitle_font_size))
+        self.subtitle_font_size_entry = entry(subtitle_card, self.subtitle_font_size_var)
+        add_field(subtitle_card, subtitle_row, "字体大小", self.subtitle_font_size_entry)
+
+        self.subtitle_max_lines_var = tk.StringVar(value=str(self.config.subtitle_max_lines))
+        self.subtitle_max_lines_combo = combo(subtitle_card, self.subtitle_max_lines_var, ["3", "4", "5", "6"], True)
+        add_field(subtitle_card, subtitle_row, "最近行数", self.subtitle_max_lines_combo)
+
+        self.subtitle_bilingual_var = tk.BooleanVar(value=self.config.subtitle_bilingual)
+        self.subtitle_bilingual_check = check(subtitle_card, "中英双语", self.subtitle_bilingual_var)
+        self.subtitle_bilingual_check.config(command=self._apply_subtitle_options)
+        add_check(subtitle_card, subtitle_row, self.subtitle_bilingual_check)
+
+        self.subtitle_top_var = tk.BooleanVar(value=self.config.subtitle_always_on_top)
+        self.subtitle_top_check = check(subtitle_card, "字幕窗置顶", self.subtitle_top_var)
+        self.subtitle_top_check.config(command=self._apply_subtitle_options)
+        add_check(subtitle_card, subtitle_row, self.subtitle_top_check)
+
+        env_card, env_row = create_card("高级配置 / 环境变量", "#475569")
+        env_card.grid(row=3, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 16))
+        env_card.grid_rowconfigure(env_row["value"], weight=1)
+
+        self.env_text = scrolledtext.ScrolledText(
+            env_card,
+            height=14,
+            relief="flat",
+            borderwidth=0,
+            bg="#f8fafc",
+            fg="#1f2937",
+            insertbackground="#1f2937",
+            padx=14,
+            pady=12,
+            font=("Consolas", 10),
+        )
+        self.env_text.grid(row=env_row["value"], column=0, columnspan=2, sticky="nsew", padx=18, pady=(0, 12))
+        env_row["value"] += 1
+
+        if os.path.exists(".env"):
+            try:
+                with open(".env", "r", encoding="utf-8") as f:
+                    self.env_text.insert(tk.END, f.read())
+            except Exception as e:
+                self.env_text.insert(tk.END, f"# Error loading .env: {e}")
+        else:
+            self.env_text.insert(tk.END, "# .env file not found. Create one here.\n")
+            self.env_text.insert(tk.END, "OPENAI_API_KEY=your_key_here\n")
+            self.env_text.insert(tk.END, "CLOUD_ASR_API_KEY=your_cloud_asr_key_here\n")
+            self.env_text.insert(tk.END, "CLOUD_ASR_MODEL=whisper-1\n")
+
+        actions = tk.Frame(env_card, bg="#ffffff")
+        actions.grid(row=env_row["value"], column=0, columnspan=2, sticky="e", padx=18, pady=(0, 16))
+        self.save_env_btn = tk.Button(
+            actions,
+            text="保存环境配置",
+            command=self.save_settings,
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=18,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.save_env_btn.pack()
+
+    def _create_dashboard_tab(self):
+        surface = tk.Frame(self.main_tab, bg="#f6f8fb")
+        surface.pack(fill="both", expand=True)
+        surface.grid_columnconfigure(1, weight=1)
+        surface.grid_rowconfigure(0, weight=1)
+
+        body = tk.Frame(surface, bg="#f6f8fb")
+        body.grid(row=0, column=0, columnspan=2, sticky="nsew", padx=20, pady=(18, 12))
+        body.grid_columnconfigure(1, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+
+        settings_card = tk.Frame(
+            body,
+            bg="#ffffff",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#e2e8f0",
+        )
+        settings_card.grid(row=0, column=0, sticky="ns", padx=(0, 18))
+        settings_card.grid_propagate(False)
+        settings_card.configure(width=420)
+
+        settings_canvas = tk.Canvas(settings_card, bg="#ffffff", bd=0, highlightthickness=0)
+        settings_scrollbar = ttk.Scrollbar(settings_card, orient="vertical", command=settings_canvas.yview)
+        settings_frame = tk.Frame(settings_canvas, bg="#ffffff")
+        settings_window = settings_canvas.create_window((0, 0), window=settings_frame, anchor="nw")
+
+        def update_scroll_region(_event):
+            settings_canvas.configure(scrollregion=settings_canvas.bbox("all"))
+
+        def update_settings_width(event):
+            settings_canvas.itemconfigure(settings_window, width=event.width)
+
+        settings_frame.bind("<Configure>", update_scroll_region)
+        settings_canvas.bind("<Configure>", update_settings_width)
+        settings_canvas.configure(yscrollcommand=settings_scrollbar.set)
+        settings_canvas.pack(side=tk.LEFT, fill="both", expand=True, padx=(16, 0), pady=16)
+        settings_scrollbar.pack(side=tk.RIGHT, fill="y", padx=(0, 8), pady=16)
+        settings_frame.grid_columnconfigure(1, weight=1)
+
+        row = {"value": 0}
+
+        def section(title, accent="#2563eb"):
+            if row["value"]:
+                tk.Frame(settings_frame, bg="#e2e8f0", height=1).grid(
+                    row=row["value"], column=0, columnspan=2, sticky="ew", padx=4, pady=(16, 12)
+                )
+                row["value"] += 1
+            tk.Label(
+                settings_frame,
+                text=title,
+                bg="#ffffff",
+                fg=accent,
+                font=("", 11, "bold"),
+                anchor="w",
+            ).grid(row=row["value"], column=0, columnspan=2, sticky="ew", padx=4, pady=(0, 10))
+            row["value"] += 1
+
+        def add_field(label_text, widget):
+            tk.Label(
+                settings_frame,
+                text=label_text,
+                bg="#ffffff",
+                fg="#334155",
+                font=("", 9, "bold"),
+                anchor="w",
+            ).grid(row=row["value"], column=0, sticky="w", padx=(4, 14), pady=5)
+            widget.grid(row=row["value"], column=1, sticky="ew", padx=(0, 4), pady=5)
+            row["value"] += 1
+
+        def entry(variable):
+            widget = tk.Entry(
+                settings_frame,
+                textvariable=variable,
+                relief="solid",
+                bd=1,
+                highlightthickness=1,
+                highlightbackground="#dbe3ef",
+                highlightcolor="#2563eb",
+                bg="#ffffff",
+                fg="#0f172a",
+                insertbackground="#0f172a",
+                font=("", 10),
+            )
+            return widget
+
+        def combo(variable, values, readonly=False):
+            widget = ttk.Combobox(
+                settings_frame,
+                textvariable=variable,
+                state="readonly" if readonly else tk.NORMAL,
+                values=values,
+                font=("", 10),
+            )
+            return widget
+
+        def check(text, variable):
+            return tk.Checkbutton(
+                settings_frame,
+                text=text,
+                variable=variable,
+                bg="#ffffff",
+                fg="#334155",
+                activebackground="#ffffff",
+                selectcolor="#ffffff",
+                anchor="w",
+                font=("", 9, "bold"),
+            )
+
+        section("设备设置")
+        self.input_device_var = tk.StringVar()
+        self.input_combo = combo(self.input_device_var, [f"{d.index}: {d.name}" for d in self.input_devices], True)
+        if self.config.input_device_index is not None:
+            for val in self.input_combo["values"]:
+                if val.startswith(f"{self.config.input_device_index}:"):
+                    self.input_combo.set(val)
+                    break
+        if not self.input_combo.get() and self.input_devices:
+            self.input_combo.current(0)
+        add_field("输入设备", self.input_combo)
+
+        section("语言与模型")
+        self.input_lang_var = tk.StringVar(value=self.config.input_language)
+        self.input_lang_combo = combo(self.input_lang_var, ["en", "zh", "fr", "es", "de", "ja", "ko"])
+        add_field("输入语言", self.input_lang_combo)
+
+        self.target_lang_var = tk.StringVar(value=self.config.translation_language)
+        self.target_lang_combo = combo(self.target_lang_var, ["en", "zh", "fr", "es", "de", "ja", "ko"])
+        add_field("目标语言", self.target_lang_combo)
+
+        self.asr_provider_var = tk.StringVar(value=self.config.asr_provider)
+        self.asr_provider_combo = combo(self.asr_provider_var, ASR_PROVIDER_OPTIONS, True)
+        add_field("ASR Provider", self.asr_provider_combo)
+
+        self.whisper_model_var = tk.StringVar(value=self.config.whisper_model)
+        self.whisper_model_combo = combo(self.whisper_model_var, WHISPER_MODEL_OPTIONS)
+        add_field("识别模型", self.whisper_model_combo)
+
+        self.cloud_asr_model_var = tk.StringVar(value=self.config.cloud_asr_model)
+        self.cloud_asr_model_entry = entry(self.cloud_asr_model_var)
+        add_field("云端ASR模型", self.cloud_asr_model_entry)
+
+        self.cloud_asr_base_url_var = tk.StringVar(value=self.config.cloud_asr_base_url or "")
+        self.cloud_asr_base_url_entry = entry(self.cloud_asr_base_url_var)
+        add_field("云端ASR地址", self.cloud_asr_base_url_entry)
+
+        self.translation_model_var = tk.StringVar(value=self.config.openai_model)
+        self.translation_model_combo = combo(self.translation_model_var, list(TRANSLATION_MODELS))
+        add_field("翻译模型", self.translation_model_combo)
+
+        self.topic_var = tk.StringVar(value=self.config.topic)
+        self.topic_entry = entry(self.topic_var)
+        add_field("主题提示", self.topic_entry)
+
+        self.whisper_initial_prompt_var = tk.StringVar(value=self.config.whisper_initial_prompt)
+        self.whisper_initial_prompt_entry = entry(self.whisper_initial_prompt_var)
+        add_field("识别提示", self.whisper_initial_prompt_entry)
+
+        section("高级参数", "#7c3aed")
+        self.pause_threshold_var = tk.StringVar(value=str(self.config.pause_threshold))
+        self.pause_threshold_entry = entry(self.pause_threshold_var)
+        add_field("停顿阈值 (秒)", self.pause_threshold_entry)
+
+        self.capture_mode_var = tk.StringVar(value="vad" if self.config.vad_enabled else self.config.audio_capture_mode)
+        self.capture_mode_combo = combo(self.capture_mode_var, ["legacy", "vad"], True)
+        add_field("采集模式", self.capture_mode_combo)
+
+        self.vad_engine_var = tk.StringVar(value=self.config.vad_engine)
+        self.vad_engine_combo = combo(self.vad_engine_var, ["energy", "webrtcvad"], True)
+        add_field("VAD 引擎", self.vad_engine_combo)
+
+        self.vad_aggressiveness_var = tk.StringVar(value=str(self.config.vad_aggressiveness))
+        self.vad_aggressiveness_entry = entry(self.vad_aggressiveness_var)
+        add_field("VAD 级别", self.vad_aggressiveness_entry)
+
+        self.vad_pre_roll_ms_var = tk.StringVar(value=str(self.config.vad_pre_roll_ms))
+        self.vad_pre_roll_ms_entry = entry(self.vad_pre_roll_ms_var)
+        add_field("预录(ms)", self.vad_pre_roll_ms_entry)
+
+        self.vad_end_silence_ms_var = tk.StringVar(value=str(self.config.vad_end_silence_ms))
+        self.vad_end_silence_ms_entry = entry(self.vad_end_silence_ms_var)
+        add_field("静音(ms)", self.vad_end_silence_ms_entry)
+
+        self.min_segment_seconds_var = tk.StringVar(value=str(self.config.min_segment_seconds))
+        self.min_segment_seconds_entry = entry(self.min_segment_seconds_var)
+        add_field("最短片段(s)", self.min_segment_seconds_entry)
+
+        self.max_segment_seconds_var = tk.StringVar(value=str(self.config.max_segment_seconds))
+        self.max_segment_seconds_entry = entry(self.max_segment_seconds_var)
+        add_field("最长片段(s)", self.max_segment_seconds_entry)
+
+        self.device_var = tk.StringVar(value=self.config.whisper_device)
+        self.device_combo = combo(self.device_var, ["auto", "cpu", "cuda"], True)
+        add_field("推理设备", self.device_combo)
+
+        self.whisper_beam_size_var = tk.StringVar(value=str(self.config.whisper_beam_size))
+        self.whisper_beam_size_entry = entry(self.whisper_beam_size_var)
+        add_field("Beam Size", self.whisper_beam_size_entry)
+
+        self.whisper_best_of_var = tk.StringVar(value=str(self.config.whisper_best_of))
+        self.whisper_best_of_entry = entry(self.whisper_best_of_var)
+        add_field("Best Of", self.whisper_best_of_entry)
+
+        self.whisper_temperature_var = tk.StringVar(value=str(self.config.whisper_temperature))
+        self.whisper_temperature_entry = entry(self.whisper_temperature_var)
+        add_field("识别温度", self.whisper_temperature_entry)
+
+        self.whisper_prompt_max_chars_var = tk.StringVar(value=str(self.config.whisper_prompt_max_chars))
+        self.whisper_prompt_max_chars_entry = entry(self.whisper_prompt_max_chars_var)
+        add_field("提示长度", self.whisper_prompt_max_chars_entry)
+
+        self.whisper_context_var = tk.BooleanVar(value=self.config.whisper_condition_on_previous_text)
+        self.whisper_context_check = check("上下文记忆", self.whisper_context_var)
+        self.whisper_context_check.grid(row=row["value"], column=1, sticky="w", padx=(0, 4), pady=6)
+        row["value"] += 1
+
+        self.asr_correction_var = tk.BooleanVar(value=self.config.asr_correction_enabled)
+        self.asr_correction_check = check("识别纠错", self.asr_correction_var)
+        self.asr_correction_check.grid(row=row["value"], column=1, sticky="w", padx=(0, 4), pady=6)
+        row["value"] += 1
+
+        self.asr_correction_window_var = tk.StringVar(value=str(self.config.asr_correction_window))
+        self.asr_correction_window_combo = combo(self.asr_correction_window_var, ["1", "2", "3"], True)
+        add_field("识别纠错窗", self.asr_correction_window_combo)
+
+        self.asr_correction_max_revisions_var = tk.StringVar(value=str(self.config.asr_correction_max_revisions))
+        self.asr_correction_max_revisions_entry = entry(self.asr_correction_max_revisions_var)
+        add_field("原文修正数", self.asr_correction_max_revisions_entry)
+
+        section("字幕设置", "#2563eb")
+        self.subtitle_font_size_var = tk.StringVar(value=str(self.config.subtitle_font_size))
+        self.subtitle_font_size_entry = entry(self.subtitle_font_size_var)
+        add_field("字体大小", self.subtitle_font_size_entry)
+
+        self.subtitle_max_lines_var = tk.StringVar(value=str(self.config.subtitle_max_lines))
+        self.subtitle_max_lines_combo = combo(self.subtitle_max_lines_var, ["3", "4", "5", "6"], True)
+        add_field("最近行数", self.subtitle_max_lines_combo)
+
+        self.subtitle_bilingual_var = tk.BooleanVar(value=self.config.subtitle_bilingual)
+        self.subtitle_bilingual_check = check("中英双语", self.subtitle_bilingual_var)
+        self.subtitle_bilingual_check.config(command=self._apply_subtitle_options)
+        self.subtitle_bilingual_check.grid(row=row["value"], column=1, sticky="w", padx=(0, 4), pady=6)
+        row["value"] += 1
+
+        self.subtitle_top_var = tk.BooleanVar(value=self.config.subtitle_always_on_top)
+        self.subtitle_top_check = check("字幕窗置顶", self.subtitle_top_var)
+        self.subtitle_top_check.config(command=self._apply_subtitle_options)
+        self.subtitle_top_check.grid(row=row["value"], column=1, sticky="w", padx=(0, 4), pady=6)
+        row["value"] += 1
+
+        section("运行状态", "#16a34a")
+        for variable in (
+            self.audio_level_var,
+            self.speech_state_var,
+            self.segment_state_var,
+            self.latency_state_var,
+            self.queue_state_var,
+        ):
+            tk.Label(
+                settings_frame,
+                textvariable=variable,
+                bg="#ffffff",
+                fg="#475569",
+                font=("", 9),
+                anchor="w",
+                justify="left",
+                wraplength=330,
+            ).grid(row=row["value"], column=0, columnspan=2, sticky="ew", padx=4, pady=2)
+            row["value"] += 1
+
+        right = tk.Frame(body, bg="#f6f8fb")
+        right.grid(row=0, column=1, sticky="nsew")
+        right.grid_rowconfigure(0, weight=3)
+        right.grid_rowconfigure(1, weight=2)
+        right.grid_columnconfigure(0, weight=1)
+
+        def card(parent, row_index, title, accent, dark=False):
+            frame = tk.Frame(parent, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0")
+            frame.grid(row=row_index, column=0, sticky="nsew", pady=(0, 16) if row_index == 0 else (0, 0))
+            frame.grid_columnconfigure(0, weight=1)
+            frame.grid_rowconfigure(1, weight=1)
+            header = tk.Frame(frame, bg="#ffffff")
+            header.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 10))
+            header.grid_columnconfigure(1, weight=1)
+            tk.Label(
+                header,
+                text=accent,
+                bg="#ffffff",
+                fg="#2563eb",
+                font=("", 12, "bold"),
+                width=2,
+            ).grid(row=0, column=0, sticky="w")
+            tk.Label(
+                header,
+                text=title,
+                bg="#ffffff",
+                fg="#0f172a",
+                font=("", 12, "bold"),
+            ).grid(row=0, column=1, sticky="w", padx=(6, 0))
+            return frame, header
+
+        subtitle_card, subtitle_header = card(right, 0, "中文字幕", "A")
+        tk.Button(
+            subtitle_header,
+            text="清空",
+            command=self.clear_subtitles,
+            bg="#ffffff",
+            fg="#475569",
+            activebackground="#f1f5f9",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=2, sticky="e", padx=(0, 4))
+        tk.Button(
+            subtitle_header,
+            text="复制",
+            command=self.copy_subtitles,
+            bg="#ffffff",
+            fg="#475569",
+            activebackground="#f1f5f9",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=3, sticky="e")
+
+        self.subtitle_area = scrolledtext.ScrolledText(
+            subtitle_card,
+            wrap="word",
+            relief="flat",
+            borderwidth=0,
+            font=("", 21),
+            bg="#0f172a",
+            fg="#f8fafc",
+            insertbackground="#f8fafc",
+            padx=22,
+            pady=18,
+        )
+        self.subtitle_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
+        self.subtitle_area.tag_configure("placeholder", foreground="#94a3b8")
+        self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
+
+        log_card, log_header = card(right, 1, "原文 / 日志", "L")
+        tk.Button(
+            log_header,
+            text="清空",
+            command=self.clear_logs,
+            bg="#ffffff",
+            fg="#475569",
+            activebackground="#f1f5f9",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=2, sticky="e", padx=(0, 4))
+        tk.Button(
+            log_header,
+            text="复制",
+            command=self.copy_logs,
+            bg="#ffffff",
+            fg="#475569",
+            activebackground="#f1f5f9",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=3, sticky="e")
+
+        self.log_area = scrolledtext.ScrolledText(
+            log_card,
+            wrap="word",
+            relief="flat",
+            borderwidth=0,
+            font=("", 10),
+            bg="#f8fafc",
+            fg="#334155",
+            insertbackground="#334155",
+            padx=16,
+            pady=14,
+        )
+        self.log_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
+        self.log_area.tag_configure("placeholder", foreground="#94a3b8")
+        self.log_area.insert(tk.END, "识别的原文、日志信息将显示在这里...", "placeholder")
+
+        bottom = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0", height=66)
+        bottom.grid(row=1, column=0, columnspan=2, sticky="ew")
+        bottom.grid_columnconfigure(2, weight=1)
+        bottom.grid_propagate(False)
+
+        status_chip = tk.Frame(bottom, bg="#ecfdf5")
+        status_chip.grid(row=0, column=0, padx=(22, 10), pady=16, sticky="w")
+        tk.Label(status_chip, text="●", bg="#ecfdf5", fg="#22c55e", font=("", 10, "bold")).pack(side=tk.LEFT, padx=(8, 4))
+        self.status_label = tk.Label(
+            status_chip,
+            textvariable=self.status_var,
+            bg="#ecfdf5",
+            fg="#334155",
+            font=("", 9, "bold"),
+            padx=8,
+            pady=5,
+        )
+        self.status_label.pack(side=tk.LEFT)
+
+        tk.Label(
+            bottom,
+            text="设备已连接" if self.input_devices else "未检测到输入设备",
+            bg="#f1f5f9",
+            fg="#475569",
+            font=("", 9, "bold"),
+            padx=14,
+            pady=7,
+        ).grid(row=0, column=1, pady=16, sticky="w")
+
+        actions = tk.Frame(bottom, bg="#ffffff")
+        actions.grid(row=0, column=3, padx=22, pady=12, sticky="e")
+
+        self.subtitle_window_btn = tk.Button(
+            actions,
+            text="打开字幕窗",
+            command=self.open_subtitle_window,
+            bg="#ffffff",
+            fg="#334155",
+            activebackground="#f1f5f9",
+            relief="solid",
+            bd=1,
+            padx=14,
+            pady=8,
+        )
+        self.subtitle_window_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.clear_subtitles_btn = tk.Button(
+            actions,
+            text="清空字幕",
+            command=self.clear_subtitles,
+            bg="#ffffff",
+            fg="#334155",
+            activebackground="#f1f5f9",
+            relief="solid",
+            bd=1,
+            padx=14,
+            pady=8,
+        )
+        self.clear_subtitles_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.start_btn = tk.Button(
+            actions,
+            text="开始收音",
+            command=self.start_listening,
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=18,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.start_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.pause_btn = tk.Button(
+            actions,
+            text="暂停",
+            command=self.toggle_pause,
+            state=tk.DISABLED,
+            bg="#e5e7eb",
+            fg="#64748b",
+            disabledforeground="#94a3b8",
+            activebackground="#dbe3ef",
+            activeforeground="#334155",
+            relief="flat",
+            padx=18,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.pause_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.stop_btn = tk.Button(
+            actions,
+            text="停止",
+            command=self.stop_listening,
+            state=tk.DISABLED,
+            bg="#e5e7eb",
+            fg="#64748b",
+            disabledforeground="#94a3b8",
+            activebackground="#dbe3ef",
+            activeforeground="#334155",
+            relief="flat",
+            padx=18,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.stop_btn.pack(side=tk.LEFT)
+        
+    def _create_main_tab(self):
+        # Main container for 2-column layout
+        container = ttk.Frame(self.main_tab, padding=(18, 16, 18, 18), style="App.TFrame")
+        container.pack(fill="both", expand=True)
+
+        # Left Panel: Settings
+        settings_shell = tk.Frame(container, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e5e7eb")
+        settings_shell.pack(side=tk.LEFT, fill="y", expand=False, padx=(0, 16))
+
+        settings_canvas = tk.Canvas(
+            settings_shell,
+            bg="#ffffff",
+            bd=0,
+            highlightthickness=0,
+            width=340,
+        )
+        settings_scrollbar = ttk.Scrollbar(settings_shell, orient="vertical", command=settings_canvas.yview)
+        settings_frame = tk.Frame(settings_canvas, bg="#ffffff")
+        settings_window = settings_canvas.create_window((0, 0), window=settings_frame, anchor="nw")
+
+        def update_scroll_region(_event):
+            settings_canvas.configure(scrollregion=settings_canvas.bbox("all"))
+
+        def update_settings_width(event):
+            settings_canvas.itemconfigure(settings_window, width=event.width)
+
+        settings_frame.bind("<Configure>", update_scroll_region)
+        settings_canvas.bind("<Configure>", update_settings_width)
+        settings_canvas.configure(yscrollcommand=settings_scrollbar.set)
+        settings_canvas.pack(side=tk.LEFT, fill="both", expand=True, padx=(10, 0), pady=10)
+        settings_scrollbar.pack(side=tk.RIGHT, fill="y", padx=(0, 4), pady=10)
+        
+        # Configure grid weights for settings
+        settings_frame.columnconfigure(1, weight=1)
+
+        # Right Panel: Logs
+        log_frame = ttk.Frame(container, style="App.TFrame")
+        log_frame.pack(side=tk.LEFT, fill="both", expand=True)
+        
+        self.row_counter = 0
+        
+        def add_setting(label_text, component, col=1, sticky="ew"):
+            # Label (Right aligned)
+            if label_text:
+                tk.Label(
+                    settings_frame,
+                    text=label_text,
+                    bg="#ffffff",
+                    fg="#4b5563",
+                    font=("", 9),
+                    anchor="w",
+                    width=10,
+                ).grid(
+                    row=self.row_counter, column=0, padx=(8, 8), pady=5, sticky="w"
+                )
+            # Component
+            component.grid(row=self.row_counter, column=col, padx=(0, 8), pady=5, sticky=sticky)
+            self.row_counter += 1
+
+        def add_separator(title):
+            if self.row_counter:
+                tk.Frame(settings_frame, bg="#e5e7eb", height=1).grid(
+                    row=self.row_counter, column=0, columnspan=2, sticky="ew", padx=8, pady=(14, 10)
+                )
+                self.row_counter += 1
+            tk.Label(
+                settings_frame,
+                text=title,
+                bg="#ffffff",
+                fg="#374151",
+                font=("", 10, "bold"),
+            ).grid(
+                row=self.row_counter, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 6)
+            )
+            self.row_counter += 1
+
+        # --- Device Settings ---
+        add_separator("设备设置")
+
+        # Input Device
+        self.input_device_var = tk.StringVar()
+        self.input_combo = ttk.Combobox(settings_frame, textvariable=self.input_device_var, state="readonly")
+        self.input_combo['values'] = [f"{d.index}: {d.name}" for d in self.input_devices]
+        if self.config.input_device_index is not None:
+            for val in self.input_combo['values']:
+                if val.startswith(f"{self.config.input_device_index}:"):
+                    self.input_combo.set(val)
+                    break
+        if not self.input_combo.get() and self.input_devices:
+             self.input_combo.current(0)
+        add_setting("输入设备", self.input_combo)
+
+        # --- Language & Model Settings ---
+        add_separator("语言与模型")
+
+        # Input Language
+        self.input_lang_var = tk.StringVar(value=self.config.input_language)
+        self.input_lang_combo = ttk.Combobox(settings_frame, textvariable=self.input_lang_var)
+        self.input_lang_combo['values'] = ['en', 'zh', 'fr', 'es', 'de', 'ja', 'ko']
+        add_setting("输入语言", self.input_lang_combo)
+
+        # Target Language
+        self.target_lang_var = tk.StringVar(value=self.config.translation_language)
+        self.target_lang_combo = ttk.Combobox(settings_frame, textvariable=self.target_lang_var)
+        self.target_lang_combo['values'] = ['en', 'zh', 'fr', 'es', 'de', 'ja', 'ko']
+        add_setting("目标语言", self.target_lang_combo)
+
+        self.asr_provider_var = tk.StringVar(value=self.config.asr_provider)
+        self.asr_provider_combo = ttk.Combobox(
+            settings_frame,
+            textvariable=self.asr_provider_var,
+            state="readonly",
+        )
+        self.asr_provider_combo["values"] = ASR_PROVIDER_OPTIONS
+        add_setting("ASR Provider", self.asr_provider_combo)
+
+        self.whisper_model_var = tk.StringVar(value=self.config.whisper_model)
+        self.whisper_model_combo = ttk.Combobox(settings_frame, textvariable=self.whisper_model_var)
+        self.whisper_model_combo["values"] = WHISPER_MODEL_OPTIONS
+        add_setting("识别模型", self.whisper_model_combo)
+
+        self.cloud_asr_model_var = tk.StringVar(value=self.config.cloud_asr_model)
+        self.cloud_asr_model_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.cloud_asr_model_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("云端ASR模型", self.cloud_asr_model_entry)
+
+        self.cloud_asr_base_url_var = tk.StringVar(value=self.config.cloud_asr_base_url or "")
+        self.cloud_asr_base_url_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.cloud_asr_base_url_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("云端ASR地址", self.cloud_asr_base_url_entry)
+
+        # Translation Model
+        self.translation_model_var = tk.StringVar(value=self.config.openai_model)
+        self.translation_model_combo = ttk.Combobox(settings_frame, textvariable=self.translation_model_var)
+        self.translation_model_combo['values'] = list(TRANSLATION_MODELS)
+        add_setting("翻译模型", self.translation_model_combo)
+
+        self.topic_var = tk.StringVar(value=self.config.topic)
+        self.topic_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.topic_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("主题提示", self.topic_entry)
+
+        self.whisper_initial_prompt_var = tk.StringVar(value=self.config.whisper_initial_prompt)
+        self.whisper_initial_prompt_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.whisper_initial_prompt_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("识别提示", self.whisper_initial_prompt_entry)
+
+        # --- Advanced Settings ---
+        add_separator("高级参数")
+
+        # Pause Threshold
+        self.pause_threshold_var = tk.StringVar(value=str(self.config.pause_threshold))
+        self.pause_threshold_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.pause_threshold_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("停顿阈值 (秒)", self.pause_threshold_entry)
+
+        self.capture_mode_var = tk.StringVar(
+            value="vad" if self.config.vad_enabled else self.config.audio_capture_mode
+        )
+        self.capture_mode_combo = ttk.Combobox(
+            settings_frame,
+            textvariable=self.capture_mode_var,
+            state="readonly",
+        )
+        self.capture_mode_combo["values"] = ["legacy", "vad"]
+        add_setting("采集模式", self.capture_mode_combo)
+
+        self.vad_engine_var = tk.StringVar(value=self.config.vad_engine)
+        self.vad_engine_combo = ttk.Combobox(
+            settings_frame,
+            textvariable=self.vad_engine_var,
+            state="readonly",
+        )
+        self.vad_engine_combo["values"] = ["energy", "webrtcvad"]
+        add_setting("VAD 引擎", self.vad_engine_combo)
+
+        self.vad_aggressiveness_var = tk.StringVar(value=str(self.config.vad_aggressiveness))
+        self.vad_aggressiveness_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.vad_aggressiveness_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("VAD 级别", self.vad_aggressiveness_entry)
+
+        self.vad_pre_roll_ms_var = tk.StringVar(value=str(self.config.vad_pre_roll_ms))
+        self.vad_pre_roll_ms_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.vad_pre_roll_ms_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("预录(ms)", self.vad_pre_roll_ms_entry)
+
+        self.vad_end_silence_ms_var = tk.StringVar(value=str(self.config.vad_end_silence_ms))
+        self.vad_end_silence_ms_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.vad_end_silence_ms_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("静音(ms)", self.vad_end_silence_ms_entry)
+
+        self.min_segment_seconds_var = tk.StringVar(value=str(self.config.min_segment_seconds))
+        self.min_segment_seconds_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.min_segment_seconds_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("最短片段(s)", self.min_segment_seconds_entry)
+
+        self.max_segment_seconds_var = tk.StringVar(value=str(self.config.max_segment_seconds))
+        self.max_segment_seconds_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.max_segment_seconds_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("最长片段(s)", self.max_segment_seconds_entry)
+
+        # Inference Device
+        self.device_var = tk.StringVar(value=self.config.whisper_device)
+        self.device_combo = ttk.Combobox(settings_frame, textvariable=self.device_var, state="readonly")
+        self.device_combo['values'] = ['auto', 'cpu', 'cuda']
+        add_setting("推理设备", self.device_combo)
+
+        self.whisper_beam_size_var = tk.StringVar(value=str(self.config.whisper_beam_size))
+        self.whisper_beam_size_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.whisper_beam_size_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("Beam Size", self.whisper_beam_size_entry)
+
+        self.whisper_best_of_var = tk.StringVar(value=str(self.config.whisper_best_of))
+        self.whisper_best_of_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.whisper_best_of_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("Best Of", self.whisper_best_of_entry)
+
+        self.whisper_temperature_var = tk.StringVar(value=str(self.config.whisper_temperature))
+        self.whisper_temperature_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.whisper_temperature_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("识别温度", self.whisper_temperature_entry)
+
+        self.whisper_prompt_max_chars_var = tk.StringVar(value=str(self.config.whisper_prompt_max_chars))
+        self.whisper_prompt_max_chars_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.whisper_prompt_max_chars_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("提示长度", self.whisper_prompt_max_chars_entry)
+
+        self.whisper_context_var = tk.BooleanVar(value=self.config.whisper_condition_on_previous_text)
+        self.whisper_context_check = tk.Checkbutton(
+            settings_frame,
+            text="上下文记忆",
+            variable=self.whisper_context_var,
+            bg="#ffffff",
+            fg="#374151",
+            activebackground="#ffffff",
+            selectcolor="#ffffff",
+            anchor="w",
+        )
+        add_setting("", self.whisper_context_check)
+
+        self.asr_correction_var = tk.BooleanVar(value=self.config.asr_correction_enabled)
+        self.asr_correction_check = tk.Checkbutton(
+            settings_frame,
+            text="识别纠错",
+            variable=self.asr_correction_var,
+            bg="#ffffff",
+            fg="#374151",
+            activebackground="#ffffff",
+            selectcolor="#ffffff",
+            anchor="w",
+        )
+        add_setting("", self.asr_correction_check)
+
+        self.asr_correction_window_var = tk.StringVar(value=str(self.config.asr_correction_window))
+        self.asr_correction_window_combo = ttk.Combobox(
+            settings_frame,
+            textvariable=self.asr_correction_window_var,
+            state="readonly",
+        )
+        self.asr_correction_window_combo["values"] = ["1", "2", "3"]
+        add_setting("识别纠错窗", self.asr_correction_window_combo)
+
+        self.asr_correction_max_revisions_var = tk.StringVar(
+            value=str(self.config.asr_correction_max_revisions)
+        )
+        self.asr_correction_max_revisions_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.asr_correction_max_revisions_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("原文修正数", self.asr_correction_max_revisions_entry)
+
+        # --- Subtitle Settings ---
+        add_separator("字幕设置")
+
+        self.subtitle_font_size_var = tk.StringVar(value=str(self.config.subtitle_font_size))
+        self.subtitle_font_size_entry = tk.Entry(
+            settings_frame,
+            textvariable=self.subtitle_font_size_var,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+        )
+        add_setting("字体大小", self.subtitle_font_size_entry)
+
+        self.subtitle_max_lines_var = tk.StringVar(value=str(self.config.subtitle_max_lines))
+        self.subtitle_max_lines_combo = ttk.Combobox(
+            settings_frame,
+            textvariable=self.subtitle_max_lines_var,
+            state="readonly",
+        )
+        self.subtitle_max_lines_combo["values"] = ["3", "4", "5", "6"]
+        add_setting("最近行数", self.subtitle_max_lines_combo)
+
+        self.subtitle_bilingual_var = tk.BooleanVar(value=self.config.subtitle_bilingual)
+        self.subtitle_bilingual_check = tk.Checkbutton(
+            settings_frame,
+            text="中英双语",
+            variable=self.subtitle_bilingual_var,
+            command=self._apply_subtitle_options,
+            bg="#ffffff",
+            fg="#374151",
+            activebackground="#ffffff",
+            selectcolor="#ffffff",
+            anchor="w",
+        )
+        add_setting("", self.subtitle_bilingual_check)
+
+        self.subtitle_top_var = tk.BooleanVar(value=self.config.subtitle_always_on_top)
+        self.subtitle_top_check = tk.Checkbutton(
+            settings_frame,
+            text="字幕窗置顶",
+            variable=self.subtitle_top_var,
+            command=self._apply_subtitle_options,
+            bg="#ffffff",
+            fg="#374151",
+            activebackground="#ffffff",
+            selectcolor="#ffffff",
+            anchor="w",
+        )
+        add_setting("", self.subtitle_top_check)
+        
+        # --- Controls ---
+        btn_frame = tk.Frame(settings_frame, bg="#ffffff")
+        btn_frame.grid(row=self.row_counter, column=0, columnspan=2, sticky="ew", padx=8, pady=(18, 10))
+        btn_frame.columnconfigure(0, weight=1)
+        btn_frame.columnconfigure(1, weight=1)
+        btn_frame.columnconfigure(2, weight=1)
+        self.row_counter += 1
+        
+        self.start_btn = tk.Button(
+            btn_frame,
+            text="开始收音",
+            command=self.start_listening,
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=14,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.start_btn.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+
+        self.pause_btn = tk.Button(
+            btn_frame,
+            text="暂停",
+            command=self.toggle_pause,
+            state=tk.DISABLED,
+            bg="#e5e7eb",
+            fg="#6b7280",
+            disabledforeground="#9ca3af",
+            activebackground="#d1d5db",
+            activeforeground="#374151",
+            relief="flat",
+            padx=14,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.pause_btn.grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        
+        self.stop_btn = tk.Button(
+            btn_frame,
+            text="停止",
+            command=self.stop_listening,
+            state=tk.DISABLED,
+            bg="#e5e7eb",
+            fg="#374151",
+            activebackground="#d1d5db",
+            activeforeground="#111827",
+            relief="flat",
+            padx=14,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.stop_btn.grid(row=0, column=2, sticky="ew", padx=(4, 0))
+
+        subtitle_btn_frame = tk.Frame(settings_frame, bg="#ffffff")
+        subtitle_btn_frame.grid(row=self.row_counter, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 12))
+        subtitle_btn_frame.columnconfigure(0, weight=1)
+        subtitle_btn_frame.columnconfigure(1, weight=1)
+        self.row_counter += 1
+
+        self.subtitle_window_btn = tk.Button(
+            subtitle_btn_frame,
+            text="打开字幕窗",
+            command=self.open_subtitle_window,
+            bg="#f9fafb",
+            fg="#374151",
+            activebackground="#eef2ff",
+            activeforeground="#1e40af",
+            relief="solid",
+            bd=1,
+            padx=10,
+            pady=8,
+        )
+        self.subtitle_window_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self.clear_subtitles_btn = tk.Button(
+            subtitle_btn_frame,
+            text="清空字幕",
+            command=self.clear_subtitles,
+            bg="#f9fafb",
+            fg="#374151",
+            activebackground="#fef2f2",
+            activeforeground="#991b1b",
+            relief="solid",
+            bd=1,
+            padx=10,
+            pady=8,
+        )
+        self.clear_subtitles_btn.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        status_box = tk.Frame(settings_frame, bg="#eff6ff", bd=0, highlightthickness=1, highlightbackground="#bfdbfe")
+        status_box.grid(row=self.row_counter, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 12))
+        status_box.columnconfigure(0, weight=1)
+        tk.Label(
+            status_box,
+            text="状态",
+            bg="#eff6ff",
+            fg="#1e40af",
+            font=("", 9, "bold"),
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 2))
+        self.status_label = tk.Label(
+            status_box,
+            textvariable=self.status_var,
+            bg="#eff6ff",
+            fg="#1e3a8a",
+            wraplength=260,
+            justify="left",
+            anchor="w",
+        )
+        self.status_label.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 10))
+        metrics_frame = tk.Frame(status_box, bg="#eff6ff")
+        metrics_frame.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 10))
+        metrics_frame.columnconfigure(0, weight=1)
+        for row_index, variable in enumerate(
+            (
+                self.audio_level_var,
+                self.speech_state_var,
+                self.segment_state_var,
+                self.latency_state_var,
+                self.queue_state_var,
+            )
+        ):
+            tk.Label(
+                metrics_frame,
+                textvariable=variable,
+                bg="#eff6ff",
+                fg="#1e3a8a",
+                font=("", 9),
+                anchor="w",
+                justify="left",
+            ).grid(row=row_index, column=0, sticky="ew", pady=1)
+        self.row_counter += 1
+
+        # --- Subtitle and Log Areas ---
+        subtitle_card = tk.Frame(log_frame, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e5e7eb")
+        subtitle_card.pack(fill="both", expand=True, pady=(0, 14))
+        tk.Label(
+            subtitle_card,
+            text="中文字幕",
+            bg="#ffffff",
+            fg="#111827",
+            font=("", 12, "bold"),
+        ).pack(anchor="w", padx=16, pady=(14, 8))
+        self.subtitle_area = scrolledtext.ScrolledText(
+            subtitle_card,
+            width=52,
+            height=14,
+            wrap="word",
+            relief="flat",
+            borderwidth=0,
+            font=("", 20),
+            bg="#111827",
+            fg="#f9fafb",
+            insertbackground="#f9fafb",
+            padx=18,
+            pady=16,
+        )
+        self.subtitle_area.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+
+        log_card = tk.Frame(log_frame, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e5e7eb")
+        log_card.pack(fill="x", expand=False)
+        tk.Label(
+            log_card,
+            text="原文 / 日志",
+            bg="#ffffff",
+            fg="#374151",
+            font=("", 10, "bold"),
+        ).pack(anchor="w", padx=16, pady=(12, 6))
+        self.log_area = scrolledtext.ScrolledText(
+            log_card,
+            width=52,
+            height=9,
+            wrap="word",
+            relief="flat",
+            borderwidth=0,
+            font=("", 10),
+            bg="#f9fafb",
+            fg="#1f2937",
+            insertbackground="#1f2937",
+            padx=12,
+            pady=10,
+        )
+        self.log_area.pack(fill="x", expand=False, padx=16, pady=(0, 14))
+
+    def _create_settings_tab(self):
+        settings_container = ttk.Frame(self.settings_tab, padding=(18, 16, 18, 18), style="App.TFrame")
+        settings_container.pack(fill="both", expand=True)
+
+        tk.Label(
+            settings_container,
+            text="环境配置",
+            bg="#f3f4f6",
+            fg="#111827",
+            font=("", 14, "bold"),
+        ).pack(anchor="w", pady=(0, 10))
+        
+        self.env_text = scrolledtext.ScrolledText(
+            settings_container,
+            width=80,
+            height=25,
+            relief="flat",
+            borderwidth=0,
+            bg="#ffffff",
+            fg="#1f2937",
+            insertbackground="#1f2937",
+            padx=14,
+            pady=12,
+            font=("Consolas", 10),
+        )
+        self.env_text.pack(expand=True, fill="both")
+        
+        # Load .env content
+        if os.path.exists(".env"):
+            try:
+                with open(".env", "r", encoding="utf-8") as f:
+                    content = f.read()
+                    self.env_text.insert(tk.END, content)
+            except Exception as e:
+                self.env_text.insert(tk.END, f"# Error loading .env: {e}")
+        else:
+             self.env_text.insert(tk.END, "# .env file not found. Create one here.\n")
+             self.env_text.insert(tk.END, "OPENAI_API_KEY=your_key_here\n")
+             self.env_text.insert(tk.END, "CLOUD_ASR_API_KEY=your_cloud_asr_key_here\n")
+             self.env_text.insert(tk.END, "CLOUD_ASR_MODEL=whisper-1\n")
+
+        btn_frame = tk.Frame(settings_container, bg="#f3f4f6")
+        btn_frame.pack(anchor="e", pady=(12, 0))
+        
+        self.save_env_btn = tk.Button(btn_frame, text="保存配置", command=self.save_settings)
+        self.save_env_btn.config(
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=16,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.save_env_btn.pack()
+
+    def save_settings(self):
+        content = self.env_text.get("1.0", tk.END).strip()
+        try:
+            with open(".env", "w", encoding="utf-8") as f:
+                f.write(content)
+            
+            # Reload environment variables
+            load_dotenv(override=True)
+            
+            # Update config
+            self.config.api_key = os.getenv("OPENAI_API_KEY", self.config.api_key)
+            self.config.base_url = os.getenv("OPENAI_BASE_URL") or None
+            self.config.openai_model = os.getenv("OPENAI_TRANSLATION_MODEL", self.config.openai_model)
+            self.config.asr_provider = os.getenv("ASR_PROVIDER", self.config.asr_provider)
+            self.config.cloud_asr_api_key = os.getenv("CLOUD_ASR_API_KEY", self.config.cloud_asr_api_key)
+            self.config.cloud_asr_base_url = os.getenv("CLOUD_ASR_BASE_URL") or None
+            self.config.cloud_asr_model = os.getenv("CLOUD_ASR_MODEL", self.config.cloud_asr_model)
+            self.config.dashscope_asr_api_key = os.getenv(
+                "DASHSCOPE_ASR_API_KEY",
+                self.config.dashscope_asr_api_key,
+            )
+            self.config.dashscope_asr_base_url = (
+                os.getenv("DASHSCOPE_ASR_BASE_URL")
+                or self.config.dashscope_asr_base_url
+            )
+            self.config.dashscope_asr_model = os.getenv(
+                "DASHSCOPE_ASR_MODEL",
+                self.config.dashscope_asr_model,
+            )
+            self.translation_model_var.set(self.config.openai_model)
+            self.asr_provider_var.set(self.config.asr_provider)
+            if self.config.asr_provider == "dashscope_realtime":
+                self.cloud_asr_model_var.set(self.config.dashscope_asr_model)
+                self.cloud_asr_base_url_var.set(self.config.dashscope_asr_base_url)
+            else:
+                self.cloud_asr_model_var.set(self.config.cloud_asr_model)
+                self.cloud_asr_base_url_var.set(self.config.cloud_asr_base_url or "")
+            
+            messagebox.showinfo("成功", "配置已保存并重新加载。")
+        except Exception as e:
+            messagebox.showerror("错误", f"保存配置失败: {e}")
+
+    def _get_device_index(self, combo_value: str) -> int:
+        return int(combo_value.split(":")[0])
+
+    def _set_status(self, message: str) -> None:
+        def _update():
+            self.status_var.set(message)
+        self.root.after(0, _update)
+
+    def _on_audio_metrics(self, metrics: AudioMetrics) -> None:
+        def _update():
+            self.audio_level_var.set(
+                f"音量：{metrics.dbfs:.1f} dBFS / RMS {metrics.rms:.0f} / {metrics.hint}"
+            )
+            self.speech_state_var.set("人声：检测到" if metrics.is_speech else "人声：未检测到")
+            self.segment_state_var.set(f"片段：{metrics.segment_ms / 1000:.1f}s")
+        self.root.after(0, _update)
+
+    def _on_pipeline_metrics(self, metrics: PipelineMetrics) -> None:
+        def _update():
+            parts = []
+            if metrics.asr_ms is not None:
+                parts.append(f"ASR {metrics.asr_ms:.0f}ms")
+            if metrics.translation_ms is not None:
+                parts.append(f"翻译 {metrics.translation_ms:.0f}ms")
+            if metrics.total_ms is not None:
+                parts.append(f"总延迟 {metrics.total_ms / 1000:.1f}s")
+            self.latency_state_var.set("耗时：" + (" / ".join(parts) if parts else "等待数据"))
+            self.queue_state_var.set(
+                "队列：音频 {audio} / 识别 {transcript} / 翻译 {translation}".format(
+                    audio=metrics.audio_queue,
+                    transcript=metrics.transcription_queue,
+                    translation=metrics.translation_queue,
+                )
+            )
+        self.root.after(0, _update)
+
+    def _reset_metrics_display(self) -> None:
+        self.audio_level_var.set("音量：等待输入")
+        self.speech_state_var.set("人声：等待检测")
+        self.segment_state_var.set("片段：0.0s")
+        self.latency_state_var.set("耗时：等待数据")
+        self.queue_state_var.set("队列：0 / 0 / 0")
+        self.asr_mode_var.set("ASR：等待启动")
+
+    def _set_pause_ready(self) -> None:
+        if self.pipeline is None:
+            return
+        self.pause_btn.config(
+            state=tk.NORMAL,
+            text="暂停",
+            bg="#f59e0b",
+            fg="#111827",
+            disabledforeground="#9ca3af",
+            activebackground="#d97706",
+            activeforeground="#111827",
+        )
+
+    def _set_pause_paused(self) -> None:
+        if self.pipeline is None:
+            return
+        self.pause_btn.config(
+            state=tk.NORMAL,
+            text="继续",
+            bg="#16a34a",
+            fg="#ffffff",
+            disabledforeground="#9ca3af",
+            activebackground="#15803d",
+            activeforeground="#ffffff",
+        )
+
+    def _set_pause_disabled(self) -> None:
+        self.pause_btn.config(
+            state=tk.DISABLED,
+            text="暂停",
+            bg="#e5e7eb",
+            fg="#6b7280",
+            disabledforeground="#9ca3af",
+            activebackground="#d1d5db",
+            activeforeground="#374151",
+        )
+
+    def _get_subtitle_font_size(self) -> int:
+        return max(12, min(36, int(self.subtitle_font_size_var.get())))
+
+    def _get_subtitle_max_lines(self) -> int:
+        return max(3, min(6, int(self.subtitle_max_lines_var.get())))
+
+    def _on_asr_preset_selected(self, _event=None) -> None:
+        preset = preset_values(self.asr_quality_preset_var.get())
+        self.whisper_model_var.set(preset.whisper_model)
+        self.whisper_beam_size_var.set(str(preset.whisper_beam_size))
+        self.whisper_best_of_var.set(str(preset.whisper_best_of))
+        self.partial_window_seconds_var.set(str(preset.partial_window_seconds))
+        self.partial_update_interval_ms_var.set(str(preset.partial_update_interval_ms))
+
+    def _apply_asr_options(self) -> bool:
+        whisper_model = self.whisper_model_var.get().strip()
+        if not whisper_model:
+            self.log_area.insert(tk.END, "错误：识别模型不能为空。\n")
+            self.log_area.see(tk.END)
+            return False
+
+        try:
+            beam_size = max(1, int(self.whisper_beam_size_var.get()))
+            best_of = max(1, int(self.whisper_best_of_var.get()))
+            temperature = max(0.0, float(self.whisper_temperature_var.get()))
+            prompt_max_chars = max(0, int(self.whisper_prompt_max_chars_var.get()))
+            vad_aggressiveness = max(0, min(3, int(self.vad_aggressiveness_var.get())))
+            vad_pre_roll_ms = max(0, int(self.vad_pre_roll_ms_var.get()))
+            vad_end_silence_ms = max(100, int(self.vad_end_silence_ms_var.get()))
+            min_segment_seconds = max(0.1, float(self.min_segment_seconds_var.get()))
+            max_segment_seconds = max(min_segment_seconds, float(self.max_segment_seconds_var.get()))
+            asr_correction_window = max(1, min(3, int(self.asr_correction_window_var.get())))
+            asr_correction_max_revisions = max(1, int(self.asr_correction_max_revisions_var.get()))
+            partial_window_seconds = max(1.0, float(self.partial_window_seconds_var.get()))
+            partial_update_interval_ms = max(200, int(self.partial_update_interval_ms_var.get()))
+            final_merge_window = max(1, min(5, int(self.final_merge_window_var.get())))
+        except ValueError:
+            self.log_area.insert(tk.END, "错误：识别或 VAD 参数格式无效。\n")
+            self.log_area.see(tk.END)
+            return False
+
+        asr_provider = self.asr_provider_var.get().strip() or "local_faster_whisper"
+        cloud_asr_model = self.cloud_asr_model_var.get().strip() or "whisper-1"
+        cloud_asr_base_url = self.cloud_asr_base_url_var.get().strip() or None
+        if asr_provider == "cloud_openai" and not (self.config.cloud_asr_api_key or "").strip():
+            self.log_area.insert(
+                tk.END,
+                "错误：云端 ASR 需要在设置页配置 CLOUD_ASR_API_KEY，不会自动复用 OPENAI_API_KEY。\n",
+            )
+            self.log_area.see(tk.END)
+            return False
+        if asr_provider == "dashscope_realtime" and not (self.config.dashscope_asr_api_key or "").strip():
+            self.log_area.insert(
+                tk.END,
+                "错误：DashScope 实时 ASR 需要在设置页配置 DASHSCOPE_ASR_API_KEY。\n",
+            )
+            self.log_area.see(tk.END)
+            return False
+
+        capture_mode = self.capture_mode_var.get().strip() or "legacy"
+        if asr_provider == "dashscope_realtime":
+            capture_mode = "vad"
+        streaming_asr_enabled = bool(self.streaming_asr_var.get()) and capture_mode == "vad"
+        if asr_provider == "dashscope_realtime":
+            streaming_asr_enabled = True
+        self.config.topic = self.topic_var.get().strip()
+        self.config.asr_provider = asr_provider
+        self.config.asr_quality_preset = self.asr_quality_preset_var.get().strip() or "balanced"
+        self.config.cloud_asr_model = cloud_asr_model
+        self.config.cloud_asr_base_url = cloud_asr_base_url
+        if asr_provider == "dashscope_realtime":
+            self.config.dashscope_asr_model = cloud_asr_model or "qwen3-asr-flash-realtime"
+            self.config.dashscope_asr_base_url = (
+                cloud_asr_base_url or "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+            )
+        self.config.whisper_model = whisper_model
+        self.config.whisper_beam_size = beam_size
+        self.config.whisper_best_of = best_of
+        self.config.whisper_temperature = temperature
+        self.config.whisper_condition_on_previous_text = bool(self.whisper_context_var.get())
+        self.config.whisper_internal_vad = bool(self.whisper_internal_vad_var.get())
+        self.config.whisper_initial_prompt = self.whisper_initial_prompt_var.get().strip()
+        self.config.whisper_prompt_max_chars = prompt_max_chars
+        self.config.streaming_asr_enabled = streaming_asr_enabled
+        self.config.partial_window_seconds = partial_window_seconds
+        self.config.partial_update_interval_ms = partial_update_interval_ms
+        self.config.final_merge_window = final_merge_window
+        self.config.audio_capture_mode = capture_mode
+        self.config.vad_enabled = capture_mode == "vad"
+        self.config.vad_engine = self.vad_engine_var.get().strip() or "energy"
+        self.config.vad_aggressiveness = vad_aggressiveness
+        self.config.vad_pre_roll_ms = vad_pre_roll_ms
+        self.config.vad_end_silence_ms = vad_end_silence_ms
+        self.config.min_segment_seconds = min_segment_seconds
+        self.config.max_segment_seconds = max_segment_seconds
+        self.config.asr_correction_enabled = bool(self.asr_correction_var.get())
+        self.config.asr_correction_window = asr_correction_window
+        self.config.asr_correction_max_revisions = asr_correction_max_revisions
+        mode = "准流式" if streaming_asr_enabled else "文件级"
+        self.asr_mode_var.set(f"ASR：{mode} / {self.config.asr_quality_preset}")
+        return True
+
+    def _apply_subtitle_options(self) -> bool:
+        try:
+            font_size = self._get_subtitle_font_size()
+            max_lines = self._get_subtitle_max_lines()
+        except ValueError:
+            self.log_area.insert(tk.END, "错误：字幕字体大小或行数格式无效。\n")
+            self.log_area.see(tk.END)
+            return False
+
+        self.config.subtitle_font_size = font_size
+        self.config.subtitle_max_lines = max_lines
+        self.config.subtitle_bilingual = bool(self.subtitle_bilingual_var.get())
+        self.config.subtitle_always_on_top = bool(self.subtitle_top_var.get())
+
+        if self.subtitle_buffer.max_lines != max_lines:
+            current_entries = self.subtitle_buffer.entries()[-max_lines:]
+            self.subtitle_buffer = SubtitleBuffer(max_lines=max_lines)
+            for entry in current_entries:
+                self.subtitle_buffer.append(
+                    entry.segment_id,
+                    entry.source_text,
+                    entry.translated_text,
+                    entry.status,
+                )
+            self.subtitle_window.buffer = self.subtitle_buffer
+
+        self.subtitle_window.set_font_size(font_size)
+        self.subtitle_window.set_show_source(self.config.subtitle_bilingual)
+        self.subtitle_window.set_always_on_top(self.config.subtitle_always_on_top)
+        self._render_subtitles()
+        return True
+
+    def open_subtitle_window(self):
+        if not self._apply_subtitle_options():
+            return
+        self.subtitle_window.open()
+
+    def clear_subtitles(self):
+        self.subtitle_buffer.clear()
+        self._render_subtitles()
+
+    def copy_subtitles(self):
+        content = self.subtitle_area.get("1.0", tk.END).strip()
+        if not content or content == "翻译结果将实时显示在这里...":
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+
+    def clear_logs(self):
+        self.log_area.delete("1.0", tk.END)
+        self.log_area.insert(tk.END, "识别的原文、日志信息将显示在这里...", "placeholder")
+
+    def copy_logs(self):
+        content = self.log_area.get("1.0", tk.END).strip()
+        if not content or content == "识别的原文、日志信息将显示在这里...":
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+
+    def _on_subtitle_entry(
+        self,
+        action: str,
+        segment_id: str,
+        source_text: str,
+        translated_text: str,
+        status: str = "translated",
+    ) -> None:
+        def _update():
+            if action == "update":
+                self.subtitle_buffer.update(segment_id, source_text, translated_text, status)
+            else:
+                self.subtitle_buffer.append(segment_id, source_text, translated_text, status)
+            self._render_subtitles()
+        self.root.after(0, _update)
+
+    def _render_subtitles(self):
+        text = self.subtitle_buffer.render(show_source=self.config.subtitle_bilingual)
+        self.subtitle_area.delete("1.0", tk.END)
+        if text:
+            self.subtitle_area.insert(tk.END, text)
+        else:
+            self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
+        self.subtitle_area.see(tk.END)
+        self.subtitle_window.update()
+
+    def start_listening(self):
+        # Update config from UI first (Main Thread)
+        input_val = self.input_combo.get()
+        input_idx = self._get_device_index(input_val) if input_val else None
+        
+        self.config.input_device_index = input_idx
+        self.config.input_language = self.input_lang_var.get()
+        self.config.translation_language = self.target_lang_var.get()
+        self.config.openai_model = self.translation_model_var.get()
+        self.config.whisper_device = self.device_var.get()
+        self.config.enable_translation = True
+        self.config.enable_subtitle = True
+        self.config.enable_tts = False
+        if not self._apply_asr_options():
+            return
+        try:
+            self.config.pause_threshold = float(self.pause_threshold_var.get())
+        except ValueError:
+            self.log_area.insert(tk.END, "错误：停顿阈值格式无效。\n")
+            return
+        if not self._apply_subtitle_options():
+            return
+
+        # Disable inputs immediately to prevent multiple clicks
+        self.is_paused = False
+        self.start_btn.config(state=tk.DISABLED)
+        self._set_pause_disabled()
+        self.stop_btn.config(
+            bg="#dc2626",
+            fg="#ffffff",
+            activebackground="#b91c1c",
+            activeforeground="#ffffff",
+        )
+        self.input_combo.config(state=tk.DISABLED)
+        self.input_lang_combo.config(state=tk.DISABLED)
+        self.target_lang_combo.config(state=tk.DISABLED)
+        self.asr_provider_combo.config(state=tk.DISABLED)
+        self.whisper_model_combo.config(state=tk.DISABLED)
+        self.cloud_asr_model_entry.config(state=tk.DISABLED)
+        self.cloud_asr_base_url_entry.config(state=tk.DISABLED)
+        self.translation_model_combo.config(state=tk.DISABLED)
+        self.topic_entry.config(state=tk.DISABLED)
+        self.whisper_initial_prompt_entry.config(state=tk.DISABLED)
+        self.asr_quality_preset_combo.config(state=tk.DISABLED)
+        self.pause_threshold_entry.config(state=tk.DISABLED)
+        self.capture_mode_combo.config(state=tk.DISABLED)
+        self.vad_engine_combo.config(state=tk.DISABLED)
+        self.vad_aggressiveness_entry.config(state=tk.DISABLED)
+        self.vad_pre_roll_ms_entry.config(state=tk.DISABLED)
+        self.vad_end_silence_ms_entry.config(state=tk.DISABLED)
+        self.min_segment_seconds_entry.config(state=tk.DISABLED)
+        self.max_segment_seconds_entry.config(state=tk.DISABLED)
+        self.device_combo.config(state=tk.DISABLED)
+        self.whisper_beam_size_entry.config(state=tk.DISABLED)
+        self.whisper_best_of_entry.config(state=tk.DISABLED)
+        self.whisper_temperature_entry.config(state=tk.DISABLED)
+        self.whisper_prompt_max_chars_entry.config(state=tk.DISABLED)
+        self.whisper_context_check.config(state=tk.DISABLED)
+        self.whisper_internal_vad_check.config(state=tk.DISABLED)
+        self.streaming_asr_check.config(state=tk.DISABLED)
+        self.partial_window_seconds_entry.config(state=tk.DISABLED)
+        self.partial_update_interval_ms_entry.config(state=tk.DISABLED)
+        self.final_merge_window_entry.config(state=tk.DISABLED)
+        self.asr_correction_check.config(state=tk.DISABLED)
+        self.asr_correction_window_combo.config(state=tk.DISABLED)
+        self.asr_correction_max_revisions_entry.config(state=tk.DISABLED)
+        
+        # Clear subtitle and log areas
+        self.subtitle_buffer.clear()
+        self._render_subtitles()
+        self._reset_metrics_display()
+        self.log_area.delete('1.0', tk.END)
+        self.log_area.insert(tk.END, "正在初始化... 请稍候。\n")
+        self.log_area.see(tk.END)
+        self._set_status("正在初始化...")
+
+        # Switch to main tab to show logs
+        self.notebook.select(self.main_tab)
+
+        threading.Thread(target=self._start_background, daemon=True).start()
+
+    def _start_background(self):
+        try:
+            # Initialize components (Background Thread)
+            # Note: GuiLogger uses root.after so it's thread-safe
+            logger = GuiLogger(
+                self.config.log_file,
+                self.log_area,
+                self._on_subtitle_entry,
+                self._set_status,
+                self._on_audio_metrics,
+                self._on_pipeline_metrics,
+            )
+            logger.log_text("开始初始化...")
+            
+            client = OpenAI(api_key=self.config.api_key, base_url=self.config.base_url)
+            logger.log_text("OpenAI 客户端已初始化。")
+            
+            dictionary = load_dictionary(self.config.dictionary_path)
+            self.config.whisper_initial_prompt = build_asr_initial_prompt(
+                user_prompt=self.config.whisper_initial_prompt,
+                topic=self.config.topic,
+                terms=source_terms(dictionary),
+                max_chars=self.config.whisper_prompt_max_chars,
+            )
+            if self.config.whisper_initial_prompt:
+                logger.log_text(
+                    f"ASR 提示词已准备 ({len(self.config.whisper_initial_prompt)} 字符)。"
+                )
+
+            # Heavy lifting: loading models
+            self._set_status("正在加载转录模型...")
+            logger.log_text("正在加载转录模型... (可能需要一些时间)")
+            transcriber = create_transcriber(self.config)
+            self._set_status("转录模型已加载")
+            logger.log_text("转录模型已加载。")
+
+            translator = build_translator(self.config, client)
+
+            self.pipeline = InterpretationPipeline(
+                config=self.config,
+                logger=logger,
+                transcriber=transcriber,
+                dictionary=dictionary,
+                translator=translator,
+                tts_engine=None,
+            )
+            
+            logger.log_text("流水线已创建。正在启动...")
+            
+            # Enable stop button (Main Thread update)
+            self.root.after(0, lambda: self.stop_btn.config(state=tk.NORMAL))
+            self._set_status("正在启动监听...")
+            
+            # Start pipeline (this method blocks until stop is called? No, we changed it to non-blocking start)
+            self.pipeline.start()
+            self.root.after(0, self._set_pause_ready)
+            
+        except Exception as e:
+            # Schedule error update on main thread
+            print(f"Background thread error: {e}")  # Print to console for debugging
+            self.root.after(0, lambda error=e: self._handle_start_error(error))
+
+    def _handle_start_error(self, e):
+        self.log_area.insert(tk.END, f"启动错误：{str(e)}\n")
+        self.log_area.see(tk.END)
+        self._set_status(f"启动错误：{str(e)}")
+        self.stop_listening() # Reset UI state
+
+    def toggle_pause(self):
+        if not self.pipeline:
+            return
+        try:
+            if self.pipeline.is_paused:
+                self.pipeline.resume()
+                self.is_paused = False
+                self._set_pause_ready()
+                self._set_status("继续监听...")
+            else:
+                self.pipeline.pause()
+                self.is_paused = True
+                self._set_pause_paused()
+                self._set_status("已暂停，点击继续恢复")
+        except Exception as e:
+            self.log_area.insert(tk.END, f"暂停切换失败：{str(e)}\n")
+            self.log_area.see(tk.END)
+            self._set_status(f"暂停切换失败：{str(e)}")
+
+    def stop_listening(self):
+        self._set_status("正在停止...")
+        self.stop_btn.config(state=tk.DISABLED)
+        self._set_pause_disabled()
+        threading.Thread(target=self._stop_background, daemon=True).start()
+
+    def _stop_background(self):
+        if self.pipeline:
+            self.pipeline.stop()
+            self.pipeline = None
+        self.root.after(0, self._reset_controls_after_stop)
+        self._set_status("已停止")
+
+    def _reset_controls_after_stop(self):
+        self.is_paused = False
+        self._reset_metrics_display()
+        self.start_btn.config(state=tk.NORMAL, bg="#2563eb", fg="#ffffff")
+        self._set_pause_disabled()
+        self.stop_btn.config(
+            state=tk.DISABLED,
+            bg="#e5e7eb",
+            fg="#374151",
+            activebackground="#d1d5db",
+            activeforeground="#111827",
+        )
+        self.input_combo.config(state="readonly")
+        self.input_lang_combo.config(state=tk.NORMAL)
+        self.target_lang_combo.config(state=tk.NORMAL)
+        self.asr_provider_combo.config(state="readonly")
+        self.whisper_model_combo.config(state=tk.NORMAL)
+        self.cloud_asr_model_entry.config(state=tk.NORMAL)
+        self.cloud_asr_base_url_entry.config(state=tk.NORMAL)
+        self.translation_model_combo.config(state=tk.NORMAL)
+        self.topic_entry.config(state=tk.NORMAL)
+        self.whisper_initial_prompt_entry.config(state=tk.NORMAL)
+        self.asr_quality_preset_combo.config(state="readonly")
+        self.pause_threshold_entry.config(state=tk.NORMAL)
+        self.capture_mode_combo.config(state="readonly")
+        self.vad_engine_combo.config(state="readonly")
+        self.vad_aggressiveness_entry.config(state=tk.NORMAL)
+        self.vad_pre_roll_ms_entry.config(state=tk.NORMAL)
+        self.vad_end_silence_ms_entry.config(state=tk.NORMAL)
+        self.min_segment_seconds_entry.config(state=tk.NORMAL)
+        self.max_segment_seconds_entry.config(state=tk.NORMAL)
+        self.device_combo.config(state="readonly")
+        self.whisper_beam_size_entry.config(state=tk.NORMAL)
+        self.whisper_best_of_entry.config(state=tk.NORMAL)
+        self.whisper_temperature_entry.config(state=tk.NORMAL)
+        self.whisper_prompt_max_chars_entry.config(state=tk.NORMAL)
+        self.whisper_context_check.config(state=tk.NORMAL)
+        self.whisper_internal_vad_check.config(state=tk.NORMAL)
+        self.streaming_asr_check.config(state=tk.NORMAL)
+        self.partial_window_seconds_entry.config(state=tk.NORMAL)
+        self.partial_update_interval_ms_entry.config(state=tk.NORMAL)
+        self.final_merge_window_entry.config(state=tk.NORMAL)
+        self.asr_correction_check.config(state=tk.NORMAL)
+        self.asr_correction_window_combo.config(state="readonly")
+        self.asr_correction_max_revisions_entry.config(state=tk.NORMAL)
+
+def run_gui(config: AppConfig):
+    root = tk.Tk()
+    app = SimInterpGUI(root, config)
+    root.mainloop()
