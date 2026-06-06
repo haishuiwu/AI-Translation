@@ -697,15 +697,34 @@ class InterpretationPipeline:
         log_revision = getattr(self.logger, "log_revision", None)
         if callable(log_revision):
             try:
+                latest_revision = segment.latest_revision()
+                revision_kwargs = {}
+                if latest_revision is not None:
+                    revision_kwargs = {
+                        "revision_type": latest_revision.revision_type,
+                        "previous_source_text": latest_revision.previous_source_text,
+                        "previous_translated_text": latest_revision.previous_translated_text,
+                        "revised_at": latest_revision.created_at.isoformat(timespec="seconds"),
+                    }
                 log_revision(
                     segment_id=segment.segment_id,
                     source_text=segment.source_text,
                     translated_text=segment.translated_text,
                     status=segment.status,
+                    **revision_kwargs,
                 )
                 return
             except TypeError:
-                pass
+                try:
+                    log_revision(
+                        segment_id=segment.segment_id,
+                        source_text=segment.source_text,
+                        translated_text=segment.translated_text,
+                        status=segment.status,
+                    )
+                    return
+                except TypeError:
+                    pass
         self.logger.log_text(f"Revised: {segment.translated_text}")
 
     def _correct_recent_segments(self) -> None:
@@ -744,12 +763,17 @@ class InterpretationPipeline:
             if self._stopping.is_set() or self._paused.is_set():
                 return
             try:
-                segment.translated_text = self.translator.translate(
+                translated_text = self.translator.translate(
                     sentence=segment.source_text,
                     target_language=self.config.translation_language,
                     previous_chunks=self.previous_chunks,
                     topic=self.config.topic,
                 ).strip()
+                segment.translated_text = translated_text
+                self.segment_store.update_latest_revision_translation(
+                    segment.segment_id,
+                    translated_text,
+                )
                 segment.updated_at = datetime.now()
                 self._log_revision(segment)
             except Exception as error:  # pragma: no cover - external model resilience

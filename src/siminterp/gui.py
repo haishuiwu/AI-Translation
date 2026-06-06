@@ -30,6 +30,7 @@ class GuiLogger(RichLogger):
         log_file,
         log_widget,
         subtitle_callback,
+        revision_callback,
         status_callback,
         audio_metrics_callback,
         pipeline_metrics_callback,
@@ -37,6 +38,7 @@ class GuiLogger(RichLogger):
         super().__init__(log_file)
         self.log_widget = log_widget
         self.subtitle_callback = subtitle_callback
+        self.revision_callback = revision_callback
         self.status_callback = status_callback
         self.audio_metrics_callback = audio_metrics_callback
         self.pipeline_metrics_callback = pipeline_metrics_callback
@@ -71,9 +73,31 @@ class GuiLogger(RichLogger):
             self.status_callback("中文字幕已更新")
         self._append_text(self.log_widget, f"译文: {translated}\n")
 
-    def log_revision(self, *, segment_id: str, source_text: str, translated_text: str, status: str) -> None:
+    def log_revision(
+        self,
+        *,
+        segment_id: str,
+        source_text: str,
+        translated_text: str,
+        status: str,
+        revision_type: str = "translation",
+        previous_source_text: str = "",
+        previous_translated_text: str = "",
+        revised_at: str = "",
+    ) -> None:
         super().log_text(f"Revised: {translated_text}")
         self.subtitle_callback("update", segment_id, source_text, translated_text, status)
+        self.revision_callback(
+            {
+                "segment_id": segment_id,
+                "revision_type": revision_type,
+                "previous_source_text": previous_source_text,
+                "revised_source_text": source_text,
+                "previous_translated_text": previous_translated_text,
+                "revised_translated_text": translated_text,
+                "revised_at": revised_at,
+            }
+        )
         self.status_callback("最近字幕已自动修正")
         self._append_text(self.log_widget, f"修正: {translated_text}\n")
 
@@ -129,6 +153,7 @@ class SimInterpGUI:
         self.latency_state_var = tk.StringVar(value="耗时：等待数据")
         self.queue_state_var = tk.StringVar(value="队列：0 / 0 / 0")
         self.asr_mode_var = tk.StringVar(value="ASR：等待启动")
+        self.revision_records: list[dict[str, str]] = []
         self.subtitle_buffer = SubtitleBuffer(max_lines=self.config.subtitle_max_lines)
         self.subtitle_window = SubtitleWindow(
             root=self.root,
@@ -204,9 +229,9 @@ class SimInterpGUI:
         body.grid_rowconfigure(0, weight=3)
         body.grid_rowconfigure(1, weight=2)
 
-        def card(parent, row_index, title, accent):
+        def card(parent, row_index, column_index, title, accent, *, padx=(0, 0), pady=(0, 0)):
             frame = tk.Frame(parent, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0")
-            frame.grid(row=row_index, column=0, sticky="nsew", pady=(0, 16) if row_index == 0 else (0, 0))
+            frame.grid(row=row_index, column=column_index, sticky="nsew", padx=padx, pady=pady)
             frame.grid_columnconfigure(0, weight=1)
             frame.grid_rowconfigure(1, weight=1)
 
@@ -230,7 +255,7 @@ class SimInterpGUI:
             ).grid(row=0, column=1, sticky="w", padx=(6, 0))
             return frame, header
 
-        subtitle_card, subtitle_header = card(body, 0, "中文字幕", "A")
+        subtitle_card, subtitle_header = card(body, 0, 0, "中文字幕", "A", pady=(0, 16))
         tk.Button(
             subtitle_header,
             text="清空",
@@ -268,9 +293,20 @@ class SimInterpGUI:
         )
         self.subtitle_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
         self.subtitle_area.tag_configure("placeholder", foreground="#94a3b8")
+        self.subtitle_area.tag_configure("subtitle_source", foreground="#94a3b8", font=("", 12))
+        self.subtitle_area.tag_configure("subtitle_partial", foreground="#bfdbfe")
+        self.subtitle_area.tag_configure("subtitle_final", foreground="#f8fafc")
+        self.subtitle_area.tag_configure("subtitle_translated", foreground="#f8fafc")
+        self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#78350f")
         self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
 
-        log_card, log_header = card(body, 1, "原文 / 日志", "L")
+        detail_grid = tk.Frame(body, bg="#f6f8fb")
+        detail_grid.grid(row=1, column=0, sticky="nsew")
+        detail_grid.grid_columnconfigure(0, weight=3)
+        detail_grid.grid_columnconfigure(1, weight=2)
+        detail_grid.grid_rowconfigure(0, weight=1)
+
+        log_card, log_header = card(detail_grid, 0, 0, "原文 / 日志", "L", padx=(0, 8))
         tk.Button(
             log_header,
             text="清空",
@@ -309,6 +345,48 @@ class SimInterpGUI:
         self.log_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
         self.log_area.tag_configure("placeholder", foreground="#94a3b8")
         self.log_area.insert(tk.END, "识别的原文、日志信息将显示在这里...", "placeholder")
+
+        revision_card, revision_header = card(detail_grid, 0, 1, "修正记录", "R", padx=(8, 0))
+        tk.Button(
+            revision_header,
+            text="清空",
+            command=self.clear_revisions,
+            bg="#ffffff",
+            fg="#475569",
+            activebackground="#f1f5f9",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=2, sticky="e", padx=(0, 4))
+        tk.Button(
+            revision_header,
+            text="复制",
+            command=self.copy_revisions,
+            bg="#ffffff",
+            fg="#475569",
+            activebackground="#f1f5f9",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=3, sticky="e")
+        self.revision_area = scrolledtext.ScrolledText(
+            revision_card,
+            wrap="word",
+            relief="flat",
+            borderwidth=0,
+            font=("", 10),
+            bg="#fff7ed",
+            fg="#431407",
+            insertbackground="#431407",
+            padx=16,
+            pady=14,
+        )
+        self.revision_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
+        self.revision_area.tag_configure("placeholder", foreground="#c2410c")
+        self.revision_area.tag_configure("revision_title", foreground="#9a3412", font=("", 10, "bold"))
+        self.revision_area.tag_configure("revision_before", foreground="#7c2d12")
+        self.revision_area.tag_configure("revision_after", foreground="#14532d")
+        self.revision_area.insert(tk.END, "自动修正记录将显示在这里...", "placeholder")
 
         bottom = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0", height=86)
         bottom.grid(row=1, column=0, sticky="ew")
@@ -2210,6 +2288,58 @@ class SimInterpGUI:
         self.root.clipboard_clear()
         self.root.clipboard_append(content)
 
+    def clear_revisions(self):
+        self.revision_records.clear()
+        self._render_revisions()
+
+    def copy_revisions(self):
+        content = self.revision_area.get("1.0", tk.END).strip()
+        if not content or content == "自动修正记录将显示在这里...":
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+
+    def _on_revision_record(self, record: dict[str, str]) -> None:
+        def _update():
+            self.revision_records.append(record)
+            self.revision_records = self.revision_records[-50:]
+            self._render_revisions()
+        self.root.after(0, _update)
+
+    def _render_revisions(self):
+        self.revision_area.delete("1.0", tk.END)
+        if not self.revision_records:
+            self.revision_area.insert(tk.END, "自动修正记录将显示在这里...", "placeholder")
+            return
+        for index, record in enumerate(self.revision_records[-20:]):
+            if index:
+                self.revision_area.insert(tk.END, "\n")
+            revision_type = record.get("revision_type", "translation")
+            title = "原文修正" if revision_type == "source" else "译文修正"
+            revised_at = record.get("revised_at") or "刚刚"
+            segment_id = record.get("segment_id", "")
+            self.revision_area.insert(
+                tk.END,
+                f"{revised_at} · {title} · {segment_id}\n",
+                "revision_title",
+            )
+            previous_source = record.get("previous_source_text", "")
+            revised_source = record.get("revised_source_text", "")
+            previous_translation = record.get("previous_translated_text", "")
+            revised_translation = record.get("revised_translated_text", "")
+            if previous_source and previous_source != revised_source:
+                self.revision_area.insert(tk.END, f"原文前：{previous_source}\n", "revision_before")
+                self.revision_area.insert(tk.END, f"原文后：{revised_source}\n", "revision_after")
+            if previous_translation and previous_translation != revised_translation:
+                self.revision_area.insert(tk.END, f"译文前：{previous_translation}\n", "revision_before")
+                self.revision_area.insert(tk.END, f"译文后：{revised_translation}\n", "revision_after")
+            if not (
+                (previous_source and previous_source != revised_source)
+                or (previous_translation and previous_translation != revised_translation)
+            ):
+                self.revision_area.insert(tk.END, "字幕已根据上下文重新稳定。\n", "revision_after")
+        self.revision_area.see(tk.END)
+
     def _on_subtitle_entry(
         self,
         action: str,
@@ -2227,10 +2357,14 @@ class SimInterpGUI:
         self.root.after(0, _update)
 
     def _render_subtitles(self):
-        text = self.subtitle_buffer.render(show_source=self.config.subtitle_bilingual)
         self.subtitle_area.delete("1.0", tk.END)
-        if text:
-            self.subtitle_area.insert(tk.END, text)
+        lines = self.subtitle_buffer.render_lines(show_source=self.config.subtitle_bilingual)
+        if lines:
+            for index, line in enumerate(lines):
+                if index:
+                    self.subtitle_area.insert(tk.END, "\n")
+                if line.text:
+                    self.subtitle_area.insert(tk.END, line.text, f"subtitle_{line.role}")
         else:
             self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
         self.subtitle_area.see(tk.END)
@@ -2306,6 +2440,8 @@ class SimInterpGUI:
         # Clear subtitle and log areas
         self.subtitle_buffer.clear()
         self._render_subtitles()
+        self.revision_records.clear()
+        self._render_revisions()
         self._reset_metrics_display()
         self.log_area.delete('1.0', tk.END)
         self.log_area.insert(tk.END, "正在初始化... 请稍候。\n")
@@ -2325,6 +2461,7 @@ class SimInterpGUI:
                 self.config.log_file,
                 self.log_area,
                 self._on_subtitle_entry,
+                self._on_revision_record,
                 self._set_status,
                 self._on_audio_metrics,
                 self._on_pipeline_metrics,

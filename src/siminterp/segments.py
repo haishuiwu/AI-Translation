@@ -6,14 +6,31 @@ from typing import Iterable, List
 
 
 @dataclass(slots=True)
+class RevisionRecord:
+    segment_id: str
+    revision_type: str
+    previous_source_text: str
+    revised_source_text: str
+    previous_translated_text: str
+    revised_translated_text: str
+    created_at: datetime = field(default_factory=datetime.now)
+
+
+@dataclass(slots=True)
 class Segment:
     segment_id: str
     source_text: str
     translated_text: str
     status: str = "translated"
     revision_count: int = 0
+    revision_history: list[RevisionRecord] = field(default_factory=list)
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
+
+    def latest_revision(self) -> RevisionRecord | None:
+        if not self.revision_history:
+            return None
+        return self.revision_history[-1]
 
 
 class SegmentStore:
@@ -93,23 +110,36 @@ class SegmentStore:
             if segment is None or segment.status == "final":
                 continue
 
+            previous_source_text = segment.source_text
+            previous_translated_text = segment.translated_text
             source_text = str(revision.get("source_text", segment.source_text)).strip()
             translated_text = str(revision.get("translated_text", segment.translated_text)).strip()
             if not translated_text:
                 continue
+            revised_source_text = source_text or previous_source_text
 
             has_changed = (
-                source_text != segment.source_text
-                or translated_text != segment.translated_text
+                revised_source_text != previous_source_text
+                or translated_text != previous_translated_text
                 or bool(revision.get("changed", False))
             )
             if not has_changed:
                 continue
 
-            segment.source_text = source_text or segment.source_text
+            segment.source_text = revised_source_text
             segment.translated_text = translated_text
             segment.status = "revised"
             segment.revision_count += 1
+            segment.revision_history.append(
+                RevisionRecord(
+                    segment_id=segment.segment_id,
+                    revision_type="translation",
+                    previous_source_text=previous_source_text,
+                    revised_source_text=segment.source_text,
+                    previous_translated_text=previous_translated_text,
+                    revised_translated_text=segment.translated_text,
+                )
+            )
             segment.updated_at = datetime.now()
             changed.append(segment)
         return changed
@@ -131,16 +161,35 @@ class SegmentStore:
             if segment.revision_count >= max_revisions:
                 continue
 
+            previous_source_text = segment.source_text
+            previous_translated_text = segment.translated_text
             source_text = str(revision.get("source_text", segment.source_text)).strip()
-            if not source_text or source_text == segment.source_text:
+            if not source_text or source_text == previous_source_text:
                 continue
 
             segment.source_text = source_text
             segment.status = "revised"
             segment.revision_count += 1
+            segment.revision_history.append(
+                RevisionRecord(
+                    segment_id=segment.segment_id,
+                    revision_type="source",
+                    previous_source_text=previous_source_text,
+                    revised_source_text=segment.source_text,
+                    previous_translated_text=previous_translated_text,
+                    revised_translated_text=segment.translated_text,
+                )
+            )
             segment.updated_at = datetime.now()
             changed.append(segment)
         return changed
+
+    def update_latest_revision_translation(self, segment_id: str, translated_text: str) -> None:
+        segment = self._find(segment_id)
+        if segment is None or not segment.revision_history:
+            return
+        latest = segment.revision_history[-1]
+        latest.revised_translated_text = translated_text.strip()
 
     def _find(self, segment_id: str) -> Segment | None:
         segment_id = segment_id.strip()

@@ -55,6 +55,35 @@ class ASRCorrectionTests(unittest.TestCase):
         self.assertEqual(first.source_text, "Docker Compose")
         self.assertEqual(first.translated_text, "医生组成")
         self.assertEqual(first.status, "revised")
+        record = first.latest_revision()
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(record.revision_type, "source")
+        self.assertEqual(record.previous_source_text, "doctor compose")
+        self.assertEqual(record.revised_source_text, "Docker Compose")
+        self.assertEqual(record.previous_translated_text, "医生组成")
+
+    def test_source_revision_record_can_receive_retranslation(self) -> None:
+        store = SegmentStore()
+        first = store.add("doctor compose", "医生组成")
+        store.add("services", "服务")
+        payload = (
+            '[{"segment_id":"%s","source_text":"Docker Compose","changed":true}]'
+        ) % first.segment_id
+        engine = ASRCorrectionEngine(FakeASRTranslator(payload), window=2)  # type: ignore[arg-type]
+
+        changed = engine.correct_recent_sources(
+            store,
+            previous_chunks=[],
+            topic="technical talk",
+        )
+        store.update_latest_revision_translation(first.segment_id, "Docker Compose")
+
+        self.assertEqual(changed, [first])
+        record = first.latest_revision()
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(record.revised_translated_text, "Docker Compose")
 
 
 if __name__ == "__main__":

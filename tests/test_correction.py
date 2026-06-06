@@ -54,6 +54,14 @@ class CorrectionTests(unittest.TestCase):
 
         self.assertEqual(len(changed), 1)
         self.assertEqual(changed[0].translated_text, "Kubernetes")
+        record = changed[0].latest_revision()
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(record.revision_type, "translation")
+        self.assertEqual(record.previous_source_text, "cubernetes")
+        self.assertEqual(record.revised_source_text, "kubernetes")
+        self.assertEqual(record.previous_translated_text, "库伯内特斯")
+        self.assertEqual(record.revised_translated_text, "Kubernetes")
 
 
 if __name__ == "__main__":

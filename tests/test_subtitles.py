@@ -15,7 +15,7 @@ class SubtitleBufferTests(unittest.TestCase):
         rendered = buffer.render(show_source=True)
 
         self.assertIn("source corrected", rendered)
-        self.assertIn("[修正] 译文一修正", rendered)
+        self.assertIn("[已修正] 译文一修正", rendered)
         self.assertNotIn("source one", rendered)
 
     def test_keeps_recent_lines_only(self) -> None:
@@ -41,6 +41,20 @@ class SubtitleBufferTests(unittest.TestCase):
         self.assertEqual(entries[0].status, "final")
         self.assertIn("你好，世界", rendered)
         self.assertNotIn("[临时]", rendered)
+
+    def test_render_lines_preserve_status_roles(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3)
+
+        buffer.update("seg_000001", "hello wor", "你好 wor", "partial")
+        buffer.update("seg_000001", "hello world", "你好，世界", "final")
+        buffer.update("seg_000001", "hello world", "你好，世界。", "revised")
+
+        lines = buffer.render_lines(show_source=True)
+
+        self.assertEqual(len(buffer.entries()), 1)
+        self.assertEqual(lines[0].role, "source")
+        self.assertEqual(lines[1].role, "revised")
+        self.assertIn("[已修正]", lines[1].text)
 
 
 if __name__ == "__main__":

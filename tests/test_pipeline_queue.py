@@ -29,13 +29,22 @@ class QueueLogger:
     def log_panel(self, message: str, title: str, style: str) -> None:
         self.panels.append((message, title, style))
 
-    def log_revision(self, *, segment_id: str, source_text: str, translated_text: str, status: str) -> None:
+    def log_revision(
+        self,
+        *,
+        segment_id: str,
+        source_text: str,
+        translated_text: str,
+        status: str,
+        **metadata: str,
+    ) -> None:
         self.revisions.append(
             {
                 "segment_id": segment_id,
                 "source_text": source_text,
                 "translated_text": translated_text,
                 "status": status,
+                **metadata,
             }
         )
 
@@ -175,6 +184,9 @@ class PipelineQueueTests(unittest.TestCase):
         self.assertEqual(translator.translation_calls, ["Docker Compose"])
         self.assertEqual(logger.revisions[-1]["segment_id"], first.segment_id)
         self.assertEqual(logger.revisions[-1]["source_text"], "Docker Compose")
+        self.assertEqual(logger.revisions[-1]["revision_type"], "source")
+        self.assertEqual(logger.revisions[-1]["previous_source_text"], "doctor compose")
+        self.assertEqual(logger.revisions[-1]["previous_translated_text"], "医生组成")
 
     def test_partial_translation_updates_active_segment_and_final_overwrites_it(self) -> None:
         config = SimpleNamespace(

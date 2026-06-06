@@ -13,6 +13,12 @@ class SubtitleEntry:
     status: str = "translated"
 
 
+@dataclass(frozen=True, slots=True)
+class SubtitleRenderLine:
+    text: str
+    role: str = "translated"
+
+
 class SubtitleBuffer:
     """Keep the recent subtitle lines shown by the main UI and subtitle window."""
 
@@ -61,17 +67,28 @@ class SubtitleBuffer:
     def entries(self) -> List[SubtitleEntry]:
         return list(self._entries)
 
-    def render(self, show_source: bool = False) -> str:
-        lines: list[str] = []
+    def render_lines(self, show_source: bool = False) -> List[SubtitleRenderLine]:
+        lines: list[SubtitleRenderLine] = []
         for entry in self._entries:
             if show_source and entry.source_text:
-                lines.append(entry.source_text)
+                lines.append(SubtitleRenderLine(entry.source_text, "source"))
             if entry.status == "revised":
-                prefix = "[修正] "
+                text = f"[已修正] {entry.translated_text}"
+                role = "revised"
             elif entry.status == "partial":
-                prefix = "[临时] "
+                text = f"[临时] {entry.translated_text}"
+                role = "partial"
+            elif entry.status == "final":
+                text = entry.translated_text
+                role = "final"
             else:
-                prefix = ""
-            lines.append(f"{prefix}{entry.translated_text}")
-            lines.append("")
-        return "\n".join(lines).strip()
+                text = entry.translated_text
+                role = "translated"
+            lines.append(SubtitleRenderLine(text, role))
+            lines.append(SubtitleRenderLine("", "spacer"))
+        if lines and lines[-1].role == "spacer":
+            lines.pop()
+        return lines
+
+    def render(self, show_source: bool = False) -> str:
+        return "\n".join(line.text for line in self.render_lines(show_source=show_source)).strip()

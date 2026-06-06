@@ -55,6 +55,11 @@ class SubtitleWindow:
             pady=14,
         )
         text.pack(fill="both", expand=True)
+        text.tag_configure("source", foreground="#9ca3af")
+        text.tag_configure("partial", foreground="#bfdbfe")
+        text.tag_configure("final", foreground="#ffffff")
+        text.tag_configure("translated", foreground="#ffffff")
+        text.tag_configure("revised", foreground="#fde68a", background="#78350f")
         text.configure(state=tk.DISABLED)
 
         self.window = window
@@ -86,9 +91,12 @@ class SubtitleWindow:
     def update(self) -> None:
         if self.text is None:
             return
-        rendered = self.buffer.render(show_source=self.show_source)
+        lines = self.buffer.render_lines(show_source=self.show_source)
         self.text.configure(state=tk.NORMAL)
         self.text.delete("1.0", tk.END)
-        if rendered:
-            self.text.insert(tk.END, rendered)
+        for index, line in enumerate(lines):
+            if index:
+                self.text.insert(tk.END, "\n")
+            if line.text:
+                self.text.insert(tk.END, line.text, line.role)
         self.text.configure(state=tk.DISABLED)
