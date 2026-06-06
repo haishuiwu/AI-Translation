@@ -16,13 +16,19 @@ class CompetitionMetricsTests(unittest.TestCase):
                 stage="translation",
                 translation_ms=180.0,
                 total_ms=1200.0,
+                tts_ms=640.0,
                 asr_status="ASR 正常",
                 translation_status="翻译正常",
                 mic_status="麦克风正常",
                 tts_status="语音待命",
                 tts_queue=1,
+                tts_spoken_count=1,
+                tts_dropped_count=2,
+                tts_failed_count=0,
+                tts_current_text="正在播报的译文",
             )
         )
+        state.observe_pipeline(PipelineMetrics(stage="tts_spoken", tts_spoken_count=2))
         state.observe_pipeline(PipelineMetrics(stage="translation", translation_ms=200.0, total_ms=800.0))
         state.record_revision()
         state.record_terminology_hits(3)
@@ -33,6 +39,7 @@ class CompetitionMetricsTests(unittest.TestCase):
         self.assertEqual(snapshot.first_partial_ms, 420.0)
         self.assertEqual(snapshot.latest_final_ms, 800.0)
         self.assertEqual(snapshot.latest_translation_ms, 200.0)
+        self.assertEqual(snapshot.latest_tts_ms, 640.0)
         self.assertEqual(snapshot.average_total_ms, 1000.0)
         self.assertEqual(snapshot.stable_segment_count, 2)
         self.assertEqual(snapshot.correction_count, 1)
@@ -41,6 +48,10 @@ class CompetitionMetricsTests(unittest.TestCase):
         self.assertEqual(snapshot.asr_status, "ASR 正常")
         self.assertEqual(snapshot.tts_status, "语音待命")
         self.assertEqual(snapshot.tts_queue, 1)
+        self.assertEqual(snapshot.tts_spoken_count, 2)
+        self.assertEqual(snapshot.tts_dropped_count, 2)
+        self.assertEqual(snapshot.tts_failed_count, 0)
+        self.assertEqual(snapshot.tts_current_text, "")
 
 
 if __name__ == "__main__":

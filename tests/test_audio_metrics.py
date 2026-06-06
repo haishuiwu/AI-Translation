@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import unittest
 
-from src.siminterp.audio.devices import classify_input_source, source_type_label
+from src.siminterp.audio.devices import (
+    assess_crosstalk_risk,
+    classify_input_source,
+    classify_output_target,
+    output_target_label,
+    source_type_label,
+)
 from src.siminterp.audio.metrics import (
     audio_level_percent,
     build_audio_metrics,
@@ -92,7 +98,12 @@ class AudioMetricsTests(unittest.TestCase):
         self.assertEqual(classify_input_source("电脑扬声器 (Realtek HD Audio output)"), "system")
         self.assertEqual(classify_input_source("VB-Audio Virtual Cable"), "virtual")
         self.assertEqual(classify_input_source("虚拟声卡输入"), "virtual")
+        self.assertEqual(classify_output_target(None, is_default=True), "speaker")
+        self.assertEqual(classify_output_target("Speakers (Realtek Audio)"), "speaker")
+        self.assertEqual(classify_output_target("USB Headphones"), "headphones")
+        self.assertEqual(classify_output_target("VB-Audio Virtual Cable"), "virtual")
         self.assertEqual(source_type_label("virtual"), "虚拟声卡")
+        self.assertEqual(output_target_label("headphones"), "耳机")
         self.assertIn("等待稳定输入", recommendation_for_quality("waiting"))
 
     def test_recommendation_mentions_better_source_for_computer_audio(self) -> None:
@@ -100,6 +111,34 @@ class AudioMetricsTests(unittest.TestCase):
 
         self.assertIn("系统混音", recommendation)
         self.assertIn("虚拟声卡", recommendation)
+
+    def test_crosstalk_risk_requires_confirmation_for_microphone_and_speaker(self) -> None:
+        risk = assess_crosstalk_risk(
+            input_source_type="microphone",
+            output_target_type="speaker",
+            presentation_mode="subtitle_voice",
+        )
+
+        self.assertEqual(risk.level, "high")
+        self.assertTrue(risk.requires_confirmation)
+        self.assertIn("再次收入", risk.message)
+
+    def test_crosstalk_risk_does_not_prompt_for_subtitle_only_or_virtual_input(self) -> None:
+        subtitle_only = assess_crosstalk_risk(
+            input_source_type="microphone",
+            output_target_type="speaker",
+            presentation_mode="subtitle_only",
+        )
+        virtual_input = assess_crosstalk_risk(
+            input_source_type="virtual",
+            output_target_type="speaker",
+            presentation_mode="subtitle_voice",
+        )
+
+        self.assertEqual(subtitle_only.level, "none")
+        self.assertFalse(subtitle_only.requires_confirmation)
+        self.assertEqual(virtual_input.level, "medium")
+        self.assertFalse(virtual_input.requires_confirmation)
 
 
 if __name__ == "__main__":

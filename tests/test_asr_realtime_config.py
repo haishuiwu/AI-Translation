@@ -113,6 +113,35 @@ class ASRRealtimeConfigTests(unittest.TestCase):
         self.assertEqual(config.max_segment_seconds, 8.0)
         self.assertIn("Docker Compose", config.topic)
         self.assertIn("Kubernetes", config.whisper_initial_prompt)
+        self.assertEqual(config.presentation_mode, "subtitle_only")
+        self.assertFalse(config.enable_tts)
+
+    def test_demo_mode_with_voice_presentation_uses_voice_demo_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--demo-mode",
+                    "--presentation-mode",
+                    "subtitle_voice",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertEqual(config.presentation_mode, "subtitle_voice")
+        self.assertTrue(config.enable_tts)
+        self.assertEqual(config.tts_provider, "edge-tts")
+        self.assertEqual(config.tts_voice, "zh-CN-XiaoxiaoNeural")
+        self.assertEqual(config.tts_speed, 1.0)
+        self.assertEqual(config.tts_queue_max, 3)
 
     def test_no_asr_fallback_and_reconnect_attempts_are_configurable(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -183,6 +212,162 @@ class ASRRealtimeConfigTests(unittest.TestCase):
 
         self.assertTrue(config.enable_tts)
         self.assertEqual(config.tts_queue_max, 2)
+        self.assertEqual(config.presentation_mode, "subtitle_voice")
+        self.assertFalse(config.tts_speak_revisions)
+
+    def test_tts_speak_revisions_is_configurable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--presentation-mode",
+                    "subtitle_voice",
+                    "--tts-speak-revisions",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertTrue(config.enable_tts)
+        self.assertTrue(config.tts_speak_revisions)
+
+    def test_default_presentation_mode_is_subtitle_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertEqual(config.presentation_mode, "subtitle_only")
+        self.assertTrue(config.enable_subtitle)
+        self.assertFalse(config.enable_tts)
+
+    def test_voice_only_presentation_mode_disables_subtitles_and_enables_tts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--presentation-mode",
+                    "voice_only",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertEqual(config.presentation_mode, "voice_only")
+        self.assertFalse(config.enable_subtitle)
+        self.assertTrue(config.enable_tts)
+        self.assertTrue(config.enable_translation)
+
+    def test_subtitle_voice_presentation_mode_enables_both_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--presentation-mode",
+                    "subtitle_voice",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertEqual(config.presentation_mode, "subtitle_voice")
+        self.assertTrue(config.enable_subtitle)
+        self.assertTrue(config.enable_tts)
+
+    def test_tts_provider_voice_speed_model_and_output_device_are_configurable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--presentation-mode",
+                    "subtitle_voice",
+                    "--tts-provider",
+                    "edge-tts",
+                    "--tts-model",
+                    "edge-default",
+                    "--voice",
+                    "zh-CN-XiaoxiaoNeural",
+                    "--tts-speed",
+                    "1.25",
+                    "--output-device",
+                    "7",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertEqual(config.tts_provider, "edge-tts")
+        self.assertEqual(config.tts_model, "edge-default")
+        self.assertEqual(config.tts_voice, "zh-CN-XiaoxiaoNeural")
+        self.assertEqual(config.tts_speed, 1.25)
+        self.assertEqual(config.output_device_index, 7)
+
+    def test_tts_options_can_be_loaded_from_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--presentation-mode",
+                    "subtitle_voice",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {
+                    "OPENAI_API_KEY": "test-key",
+                    "TTS_PROVIDER": "edge-tts",
+                    "TTS_VOICE": "zh-CN-YunxiNeural",
+                    "TTS_SPEED": "0.9",
+                },
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertEqual(config.tts_provider, "edge-tts")
+        self.assertEqual(config.tts_voice, "zh-CN-YunxiNeural")
+        self.assertEqual(config.tts_speed, 0.9)
 
 
 if __name__ == "__main__":

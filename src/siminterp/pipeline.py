@@ -5,7 +5,7 @@ import threading
 import time
 import tempfile
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Deque, Dict, Optional, Union
@@ -47,9 +47,11 @@ class AudioWorkItem:
 
 @dataclass(slots=True)
 class TTSWorkItem:
-    text: str
     segment_id: str = ""
+    text: str = ""
     status: str = "final"
+    revision_count: int = 0
+    created_at: float = field(default_factory=time.monotonic)
 
 
 class InterpretationPipeline:
@@ -112,6 +114,14 @@ class InterpretationPipeline:
         self._streaming_segment_ids: dict[str, str] = {}
         self._provider_health: dict[str, ProviderHealth] = {}
         self._seen_terminology_hits: set[tuple[str, str]] = set()
+        self._tts_history: set[tuple[str, str]] = set()
+        self._tts_started_segments: set[str] = set()
+        self._tts_lock = threading.RLock()
+        self._tts_current_item: Optional[TTSWorkItem] = None
+        self._tts_stop_requested = threading.Event()
+        self._tts_spoken_count = 0
+        self._tts_dropped_count = 0
+        self._tts_failed_count = 0
         self._audio_worker_started = False
         self._partial_worker_started = False
         self._asr_fallback_started = False
@@ -238,6 +248,34 @@ class InterpretationPipeline:
     def is_paused(self) -> bool:
         return self._paused.is_set()
 
+    def clear_tts_queue(self) -> int:
+        """Drop pending speech work without touching ASR, translation, or subtitles."""
+
+        dropped = self._drain_tts_queue(count_dropped=True)
+        if dropped:
+            self._emit_provider_health(
+                ProviderHealth(name="tts", status="ready", message=f"已清空 {dropped} 条待播译文。")
+            )
+        else:
+            self._emit_provider_health(ProviderHealth(name="tts", status="ready", message="播报队列为空。"))
+        self._log_pipeline_metrics(PipelineMetrics(stage="tts_cleared"))
+        return dropped
+
+    def stop_current_tts(self) -> bool:
+        """Request the current TTS playback to stop if the engine supports it."""
+
+        with self._tts_lock:
+            has_current = self._tts_current_item is not None
+            if has_current:
+                self._tts_stop_requested.set()
+        stopper = getattr(self.tts_engine, "stop", None)
+        if has_current and callable(stopper):
+            stopper()
+        message = "已请求停止当前播报。" if has_current else "当前没有正在播报的译文。"
+        self._emit_provider_health(ProviderHealth(name="tts", status="ready", message=message))
+        self._log_pipeline_metrics(PipelineMetrics(stage="tts_stop_requested"))
+        return has_current
+
     def stop(self) -> None:
         self._stopping.set()
         self._paused.clear()
@@ -252,6 +290,10 @@ class InterpretationPipeline:
         if self._stop_listening:
             self._stop_listening(wait_for_stop=False)
             self._stop_listening = None
+        with self._tts_lock:
+            has_current_tts = self._tts_current_item is not None
+        if has_current_tts:
+            self.stop_current_tts()
         
         self._drain_pending_work()
 
@@ -805,6 +847,11 @@ class InterpretationPipeline:
         metrics.transcription_queue = self.transcription_queue.qsize()
         metrics.translation_queue = self.translation_queue.qsize() if self.translation_queue else 0
         metrics.tts_queue = self.tts_queue.qsize() if self.tts_queue else 0
+        with self._tts_lock:
+            metrics.tts_spoken_count = self._tts_spoken_count
+            metrics.tts_dropped_count = self._tts_dropped_count
+            metrics.tts_failed_count = self._tts_failed_count
+            metrics.tts_current_text = self._tts_current_item.text if self._tts_current_item else ""
         metrics.asr_status = self._provider_health.get("asr", ProviderHealth("asr", "waiting")).message
         metrics.translation_status = self._provider_health.get(
             "translation",
@@ -881,7 +928,17 @@ class InterpretationPipeline:
         text = segment.translated_text.strip()
         if not text:
             return
-        item = TTSWorkItem(text=text, segment_id=segment.segment_id, status=status)
+        normalized_status = "revised" if status == "revised" else "final"
+        item = TTSWorkItem(
+            segment_id=segment.segment_id,
+            text=text,
+            status=normalized_status,
+            revision_count=segment.revision_count,
+        )
+        if not self._accept_tts_work_item(item):
+            return
+        if item.status == "revised" and item.segment_id:
+            self._drain_tts_queue(segment_id=item.segment_id, count_dropped=True)
         try:
             self.tts_queue.put_nowait(item)
         except queue.Full:
@@ -892,9 +949,27 @@ class InterpretationPipeline:
                 self._emit_provider_health(
                     ProviderHealth(name="tts", status="backlog", message="语音播报队列已满，已跳过过旧译文。")
                 )
+                self._increment_tts_dropped(1)
+                self._log_pipeline_metrics(PipelineMetrics(stage="tts_dropped"))
                 return
         self._emit_provider_health(ProviderHealth(name="tts", status="queued", message="稳定译文已加入语音播报队列。"))
         self._log_pipeline_metrics(PipelineMetrics(stage="tts_queued"))
+
+    def _accept_tts_work_item(self, item: TTSWorkItem) -> bool:
+        key = self._tts_key(item)
+        with self._tts_lock:
+            if key in self._tts_history:
+                self._log_pipeline_metrics(PipelineMetrics(stage="tts_deduped"))
+                return False
+            if item.status == "revised" and item.segment_id in self._tts_started_segments:
+                if not bool(getattr(self.config, "tts_speak_revisions", False)):
+                    self._log_pipeline_metrics(PipelineMetrics(stage="tts_revision_skipped"))
+                    return False
+            self._tts_history.add(key)
+            return True
+
+    def _tts_key(self, item: TTSWorkItem) -> tuple[str, str]:
+        return item.segment_id.strip(), item.text.strip()
 
     def _drop_oldest_tts_task(self) -> None:
         if self.tts_queue is None:
@@ -905,7 +980,39 @@ class InterpretationPipeline:
         except queue.Empty:
             return
         if dropped is not None:
+            self._increment_tts_dropped(1)
             self._log_queue_status("语音播报队列积压，已丢弃一条过旧译文。")
+            self._log_pipeline_metrics(PipelineMetrics(stage="tts_dropped"))
+
+    def _drain_tts_queue(self, *, segment_id: str | None = None, count_dropped: bool = False) -> int:
+        if self.tts_queue is None:
+            return 0
+        kept: list[Optional[TTSWorkItem]] = []
+        dropped = 0
+        while True:
+            try:
+                item = self.tts_queue.get_nowait()
+            except queue.Empty:
+                break
+            should_drop = item is not None and (segment_id is None or item.segment_id == segment_id)
+            if should_drop:
+                dropped += 1
+            else:
+                kept.append(item)
+            try:
+                self.tts_queue.task_done()
+            except ValueError:
+                pass
+        for item in kept:
+            self.tts_queue.put_nowait(item)
+        if count_dropped and dropped:
+            self._increment_tts_dropped(dropped)
+            self._log_pipeline_metrics(PipelineMetrics(stage="tts_dropped"))
+        return dropped
+
+    def _increment_tts_dropped(self, count: int = 1) -> None:
+        with self._tts_lock:
+            self._tts_dropped_count += max(0, int(count))
 
     def _signal_tts_shutdown(self) -> None:
         if self.tts_queue is None:
@@ -1024,16 +1131,46 @@ class InterpretationPipeline:
             if self._stopping.is_set() or self._paused.is_set():
                 self.tts_queue.task_done()
                 continue
+            tts_started_at: float | None = None
             try:
+                with self._tts_lock:
+                    self._tts_current_item = item
+                    self._tts_stop_requested.clear()
+                    if item.segment_id:
+                        self._tts_started_segments.add(item.segment_id)
                 self._emit_provider_health(ProviderHealth(name="tts", status="running", message="正在播报稳定译文。"))
+                self._log_pipeline_metrics(PipelineMetrics(stage="tts_running"))
+                tts_started_at = time.monotonic()
                 self.tts_engine.speak(item.text, self.config.output_device_index)
-                self._emit_provider_health(ProviderHealth(name="tts", status="ready", message="语音播报完成，等待下一条稳定译文。"))
-                self._log_pipeline_metrics(PipelineMetrics(stage="tts_spoken"))
+                tts_ms = (time.monotonic() - tts_started_at) * 1000.0
+                if self._tts_stop_requested.is_set():
+                    with self._tts_lock:
+                        self._tts_current_item = None
+                    self._emit_provider_health(ProviderHealth(name="tts", status="ready", message="当前播报已停止。"))
+                    self._log_pipeline_metrics(PipelineMetrics(stage="tts_stopped", tts_ms=tts_ms))
+                else:
+                    with self._tts_lock:
+                        self._tts_spoken_count += 1
+                        self._tts_current_item = None
+                    self._emit_provider_health(
+                        ProviderHealth(name="tts", status="ready", message="语音播报完成，等待下一条稳定译文。")
+                    )
+                    self._log_pipeline_metrics(PipelineMetrics(stage="tts_spoken", tts_ms=tts_ms))
             except Exception as error:  # pragma: no cover - runtime safety
+                tts_ms = None
+                if tts_started_at is not None:
+                    tts_ms = (time.monotonic() - tts_started_at) * 1000.0
+                with self._tts_lock:
+                    self._tts_failed_count += 1
+                    self._tts_current_item = None
                 message = friendly_error_message(error, context="语音播报")
                 self._emit_provider_health(
                     ProviderHealth(name="tts", status="error", message=message, last_error=str(error))
                 )
                 self.logger.log_panel(message, "TTS", "yellow")
+                self._log_pipeline_metrics(PipelineMetrics(stage="tts_failed", tts_ms=tts_ms))
             finally:
+                with self._tts_lock:
+                    self._tts_current_item = None
+                    self._tts_stop_requested.clear()
                 self.tts_queue.task_done()

@@ -10,6 +10,7 @@ class CompetitionMetricsSnapshot:
     first_partial_ms: float | None = None
     latest_final_ms: float | None = None
     latest_translation_ms: float | None = None
+    latest_tts_ms: float | None = None
     average_total_ms: float | None = None
     stable_segment_count: int = 0
     correction_count: int = 0
@@ -20,6 +21,10 @@ class CompetitionMetricsSnapshot:
     mic_status: str = ""
     tts_status: str = ""
     tts_queue: int = 0
+    tts_spoken_count: int = 0
+    tts_dropped_count: int = 0
+    tts_failed_count: int = 0
+    tts_current_text: str = ""
 
 
 class CompetitionMetricsState:
@@ -29,6 +34,7 @@ class CompetitionMetricsState:
         self._first_partial_ms: float | None = None
         self._latest_final_ms: float | None = None
         self._latest_translation_ms: float | None = None
+        self._latest_tts_ms: float | None = None
         self._total_ms_sum = 0.0
         self._total_ms_count = 0
         self._stable_segment_count = 0
@@ -40,6 +46,10 @@ class CompetitionMetricsState:
         self._mic_status = ""
         self._tts_status = ""
         self._tts_queue = 0
+        self._tts_spoken_count = 0
+        self._tts_dropped_count = 0
+        self._tts_failed_count = 0
+        self._tts_current_text = ""
 
     def observe_pipeline(self, metrics: PipelineMetrics) -> CompetitionMetricsSnapshot:
         if metrics.stage == "partial_translation" and metrics.total_ms is not None:
@@ -55,6 +65,8 @@ class CompetitionMetricsState:
 
         if metrics.translation_ms is not None:
             self._latest_translation_ms = metrics.translation_ms
+        if metrics.tts_ms is not None:
+            self._latest_tts_ms = metrics.tts_ms
 
         if metrics.asr_status:
             self._asr_status = metrics.asr_status
@@ -67,6 +79,13 @@ class CompetitionMetricsState:
             self._tts_queue = metrics.tts_queue
         elif metrics.tts_queue:
             self._tts_queue = metrics.tts_queue
+        self._tts_spoken_count = max(self._tts_spoken_count, metrics.tts_spoken_count)
+        self._tts_dropped_count = max(self._tts_dropped_count, metrics.tts_dropped_count)
+        self._tts_failed_count = max(self._tts_failed_count, metrics.tts_failed_count)
+        if metrics.tts_current_text:
+            self._tts_current_text = metrics.tts_current_text
+        elif metrics.stage in {"tts_spoken", "tts_stopped", "tts_failed"}:
+            self._tts_current_text = ""
 
         return self.snapshot()
 
@@ -94,6 +113,7 @@ class CompetitionMetricsState:
             first_partial_ms=self._first_partial_ms,
             latest_final_ms=self._latest_final_ms,
             latest_translation_ms=self._latest_translation_ms,
+            latest_tts_ms=self._latest_tts_ms,
             average_total_ms=average_total,
             stable_segment_count=self._stable_segment_count,
             correction_count=self._correction_count,
@@ -104,4 +124,8 @@ class CompetitionMetricsState:
             mic_status=self._mic_status,
             tts_status=self._tts_status,
             tts_queue=self._tts_queue,
+            tts_spoken_count=self._tts_spoken_count,
+            tts_dropped_count=self._tts_dropped_count,
+            tts_failed_count=self._tts_failed_count,
+            tts_current_text=self._tts_current_text,
         )

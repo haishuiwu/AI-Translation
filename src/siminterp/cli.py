@@ -11,6 +11,7 @@ from .openai_models import (
 )
 from .asr_presets import ASR_QUALITY_PRESETS
 from .scenario_presets import SCENARIO_PRESET_KEYS
+from .config import PRESENTATION_MODES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -196,6 +197,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable audio playback of translations via OpenAI text-to-speech.",
     )
     parser.add_argument(
+        "--presentation-mode",
+        choices=PRESENTATION_MODES,
+        help=(
+            "Presentation mode for translated output: subtitle_only, voice_only, or subtitle_voice. "
+            "When set, it explicitly controls subtitle and TTS output."
+        ),
+    )
+    parser.add_argument(
         "--model",
         help=(
             "OpenAI model identifier to use for translation. "
@@ -212,7 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tts-provider",
         choices=["openai", "coqui", "edge-tts"],
-        default="openai",
+        default=None,
         help="Text-to-speech provider to use (openai, coqui, or edge-tts).",
     )
     parser.add_argument(
@@ -225,13 +234,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--voice",
-        default="alloy",
+        default=None,
         help="Voice preset for text-to-speech playback.",
     )
     parser.add_argument(
         "--tts-speed",
         type=float,
-        default=1.0,
+        default=None,
         help="Playback speed multiplier for text-to-speech audio.",
     )
     parser.add_argument(
@@ -239,6 +248,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Maximum stable translation speech tasks kept before older speech tasks are dropped.",
+    )
+    parser.add_argument(
+        "--tts-speak-revisions",
+        action="store_true",
+        help="Speak revised translations even when an earlier version of the same segment has already started playing.",
     )
     parser.add_argument(
         "--transcriber",

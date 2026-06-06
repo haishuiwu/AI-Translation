@@ -42,8 +42,13 @@ class PipelineMetrics:
     tts_queue: int = 0
     asr_ms: Optional[float] = None
     translation_ms: Optional[float] = None
+    tts_ms: Optional[float] = None
     total_ms: Optional[float] = None
     message: str = ""
+    tts_spoken_count: int = 0
+    tts_dropped_count: int = 0
+    tts_failed_count: int = 0
+    tts_current_text: str = ""
     asr_status: str = ""
     translation_status: str = ""
     mic_status: str = ""

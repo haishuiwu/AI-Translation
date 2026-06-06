@@ -14,6 +14,9 @@ from .openai_models import DEFAULT_TTS_MODEL, DEFAULT_TRANSLATION_MODEL
 from .scenario_presets import normalize_scenario_preset, scenario_values
 
 
+PRESENTATION_MODES: tuple[str, ...] = ("subtitle_only", "voice_only", "subtitle_voice")
+
+
 @dataclass(slots=True)
 class AppConfig:
     """Container for user configurable runtime options."""
@@ -25,6 +28,7 @@ class AppConfig:
     output_device_index: Optional[int]
     input_language: str
     translation_language: str
+    presentation_mode: str
     enable_translation: bool
     enable_subtitle: bool
     enable_tts: bool
@@ -44,6 +48,7 @@ class AppConfig:
     tts_provider: str
     tts_model: str
     tts_queue_max: int
+    tts_speak_revisions: bool
     asr_provider: str
     cloud_asr_api_key: Optional[str]
     cloud_asr_base_url: Optional[str]
@@ -199,7 +204,29 @@ def build_config(args) -> AppConfig:
         or os.getenv("OPENAI_TTS_MODEL")
         or DEFAULT_TTS_MODEL
     )
+    tts_provider = getattr(args, "tts_provider", None) or os.getenv("TTS_PROVIDER") or "openai"
+    tts_voice = getattr(args, "voice", None) or os.getenv("TTS_VOICE") or "alloy"
+    tts_speed = max(0.25, float(getattr(args, "tts_speed", None) or os.getenv("TTS_SPEED") or 1.0))
     tts_queue_max = max(1, int(getattr(args, "tts_queue_max", None) or os.getenv("TTS_QUEUE_MAX") or 3))
+    tts_speak_revisions = bool(getattr(args, "tts_speak_revisions", False)) or _env_truthy(
+        "TTS_SPEAK_REVISIONS"
+    )
+    presentation_mode, presentation_explicit = _presentation_mode_from_args(args)
+    enable_subtitle, enable_tts = presentation_flags(presentation_mode)
+    if demo_mode and enable_tts:
+        if not getattr(args, "tts_provider", None) and not os.getenv("TTS_PROVIDER"):
+            tts_provider = REALTIME_DEMO_SETTINGS.voice_tts_provider
+        if not getattr(args, "voice", None) and not os.getenv("TTS_VOICE"):
+            tts_voice = REALTIME_DEMO_SETTINGS.voice_tts_voice
+        if not getattr(args, "tts_speed", None) and not os.getenv("TTS_SPEED"):
+            tts_speed = REALTIME_DEMO_SETTINGS.voice_tts_speed
+        if not getattr(args, "tts_queue_max", None) and not os.getenv("TTS_QUEUE_MAX"):
+            tts_queue_max = REALTIME_DEMO_SETTINGS.voice_tts_queue_max
+    enable_translation = bool(
+        getattr(args, "translate", False)
+        or getattr(args, "gui", False)
+        or presentation_explicit
+    )
     asr_provider = (
         getattr(args, "asr_provider", None)
         or os.getenv("ASR_PROVIDER")
@@ -250,9 +277,10 @@ def build_config(args) -> AppConfig:
         output_device_index=getattr(args, "output_device", None),
         input_language=normalize_language_code(getattr(args, "input_language", "en"), default="en"),
         translation_language=normalize_language_code(getattr(args, "target_language", "zh"), default="zh"),
-        enable_translation=bool(getattr(args, "translate", False) or getattr(args, "gui", False)),
-        enable_subtitle=bool(getattr(args, "enable_subtitle", True)),
-        enable_tts=bool(getattr(args, "tts", False)),
+        presentation_mode=presentation_mode,
+        enable_translation=enable_translation,
+        enable_subtitle=enable_subtitle,
+        enable_tts=enable_tts,
         audio_capture_mode=audio_capture_mode,
         vad_enabled=vad_enabled,
         vad_engine=getattr(args, "vad_engine", "energy"),
@@ -265,10 +293,11 @@ def build_config(args) -> AppConfig:
         topic=getattr(args, "topic", "") or (REALTIME_DEMO_SETTINGS.topic if demo_mode else ""),
         scenario_preset=scenario_preset,
         openai_model=openai_model,
-        tts_voice=getattr(args, "voice", "alloy"),
-        tts_provider=getattr(args, "tts_provider", "openai"),
+        tts_voice=tts_voice,
+        tts_provider=tts_provider,
         tts_model=tts_model,
         tts_queue_max=tts_queue_max,
+        tts_speak_revisions=tts_speak_revisions,
         asr_provider=asr_provider,
         cloud_asr_api_key=cloud_asr_api_key,
         cloud_asr_base_url=cloud_asr_base_url,
@@ -302,7 +331,7 @@ def build_config(args) -> AppConfig:
         phrase_time_limit=max(1, int(getattr(args, "phrase_time_limit", 8))),
         pause_threshold=max(0.1, float(getattr(args, "pause_threshold", 0.8))),
         ambient_duration=max(0.0, float(getattr(args, "ambient_duration", 2.0))),
-        tts_speed=max(0.25, float(getattr(args, "tts_speed", 1.0))),
+        tts_speed=tts_speed,
         log_file=log_file,
         translation_temperature=float(getattr(args, "temperature", 0.0)),
         subtitle_font_size=subtitle_font_size,
@@ -321,3 +350,57 @@ def build_config(args) -> AppConfig:
 
 def _value_or_default(value, default):
     return default if value is None else value
+
+
+def _env_truthy(name: str) -> bool:
+    value = os.getenv(name, "").strip().casefold()
+    return value in {"1", "true", "yes", "on"}
+
+
+def normalize_presentation_mode(value: str | None, *, default: str = "subtitle_only") -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return default
+    if "(" in raw and ")" in raw:
+        raw = raw[raw.rfind("(") + 1 : raw.rfind(")")].strip()
+    normalized = raw.replace("-", "_").replace(" ", "_").casefold()
+    aliases = {
+        "subtitle": "subtitle_only",
+        "subtitles": "subtitle_only",
+        "subtitle_only": "subtitle_only",
+        "text": "subtitle_only",
+        "仅字幕": "subtitle_only",
+        "字幕": "subtitle_only",
+        "voice": "voice_only",
+        "voice_only": "voice_only",
+        "audio": "voice_only",
+        "speech": "voice_only",
+        "仅语音": "voice_only",
+        "语音": "voice_only",
+        "subtitle_voice": "subtitle_voice",
+        "subtitles_voice": "subtitle_voice",
+        "subtitle_and_voice": "subtitle_voice",
+        "voice_subtitle": "subtitle_voice",
+        "字幕语音": "subtitle_voice",
+        "字幕+语音": "subtitle_voice",
+    }
+    return aliases.get(normalized, default)
+
+
+def presentation_flags(mode: str) -> tuple[bool, bool]:
+    normalized = normalize_presentation_mode(mode)
+    return normalized != "voice_only", normalized in {"voice_only", "subtitle_voice"}
+
+
+def _presentation_mode_from_args(args) -> tuple[str, bool]:
+    explicit_value = getattr(args, "presentation_mode", None) or os.getenv("PRESENTATION_MODE")
+    if explicit_value:
+        return normalize_presentation_mode(explicit_value), True
+
+    enable_subtitle = bool(getattr(args, "enable_subtitle", True))
+    enable_tts = bool(getattr(args, "tts", False))
+    if enable_tts and not enable_subtitle:
+        return "voice_only", False
+    if enable_tts:
+        return "subtitle_voice", False
+    return "subtitle_only", False

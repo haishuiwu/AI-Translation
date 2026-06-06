@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from src.siminterp.audio.metrics import PipelineMetrics
 from src.siminterp.dictionary import TranslationTerminology
-from src.siminterp.pipeline import InterpretationPipeline, TranscriptItem
+from src.siminterp.pipeline import InterpretationPipeline, TranscriptItem, TTSWorkItem
 
 
 class DummyTranscriber:
@@ -130,9 +130,18 @@ class EchoTranslator:
 class DummyTTSEngine:
     def __init__(self) -> None:
         self.spoken: list[str] = []
+        self.stopped = False
 
     def speak(self, text: str, output_device_index) -> None:
         self.spoken.append(text)
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+class FailingTTSEngine(DummyTTSEngine):
+    def speak(self, text: str, output_device_index) -> None:
+        raise RuntimeError("tts failed")
 
 
 class PipelineQueueTests(unittest.TestCase):
@@ -424,7 +433,171 @@ class PipelineQueueTests(unittest.TestCase):
         item = pipeline.tts_queue.get_nowait()
         self.assertEqual(item.text, "第二条稳定译文")
         self.assertEqual(item.status, "revised")
+        self.assertEqual(item.segment_id, second.segment_id)
+        self.assertEqual(item.revision_count, second.revision_count)
+        self.assertGreater(item.created_at, 0)
         self.assertIn("语音播报队列积压", logger.queue_messages[-1])
+        self.assertEqual(logger.pipeline_metrics[-1].tts_dropped_count, 1)
+
+    def test_tts_queue_deduplicates_same_segment_and_text(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=True,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            tts_queue_max=3,
+            stop_join_timeout=0.2,
+            output_device_index=None,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            tts_engine=DummyTTSEngine(),  # type: ignore[arg-type]
+        )
+        stable = pipeline.segment_store.add("hello", "稳定译文")
+
+        pipeline._enqueue_stable_tts(stable, "final")
+        pipeline._enqueue_stable_tts(stable, "final")
+
+        assert pipeline.tts_queue is not None
+        self.assertEqual(pipeline.tts_queue.qsize(), 1)
+        self.assertTrue(any(metrics.stage == "tts_deduped" for metrics in logger.pipeline_metrics))
+
+    def test_revised_tts_replaces_pending_final_but_skips_after_started_by_default(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=True,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            tts_queue_max=3,
+            stop_join_timeout=0.2,
+            output_device_index=None,
+            tts_speak_revisions=False,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            tts_engine=DummyTTSEngine(),  # type: ignore[arg-type]
+        )
+        segment = pipeline.segment_store.add("hello", "旧译文")
+
+        pipeline._enqueue_stable_tts(segment, "final")
+        segment.translated_text = "新译文"
+        segment.revision_count = 1
+        pipeline._enqueue_stable_tts(segment, "revised")
+
+        assert pipeline.tts_queue is not None
+        item = pipeline.tts_queue.get_nowait()
+        self.assertEqual(item.text, "新译文")
+        self.assertEqual(item.status, "revised")
+        self.assertEqual(logger.pipeline_metrics[-1].tts_dropped_count, 1)
+
+        pipeline._tts_started_segments.add(segment.segment_id)
+        segment.translated_text = "再次修正"
+        segment.revision_count = 2
+        pipeline._enqueue_stable_tts(segment, "revised")
+
+        self.assertTrue(pipeline.tts_queue.empty())
+        self.assertTrue(any(metrics.stage == "tts_revision_skipped" for metrics in logger.pipeline_metrics))
+
+    def test_revised_tts_can_play_after_started_when_enabled(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=True,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            tts_queue_max=3,
+            stop_join_timeout=0.2,
+            output_device_index=None,
+            tts_speak_revisions=True,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            tts_engine=DummyTTSEngine(),  # type: ignore[arg-type]
+        )
+        segment = pipeline.segment_store.add("hello", "修正版")
+        segment.revision_count = 1
+        pipeline._tts_started_segments.add(segment.segment_id)
+
+        pipeline._enqueue_stable_tts(segment, "revised")
+
+        assert pipeline.tts_queue is not None
+        item = pipeline.tts_queue.get_nowait()
+        self.assertEqual(item.text, "修正版")
+        self.assertEqual(item.status, "revised")
+
+    def test_clear_tts_queue_drops_pending_items_without_touching_subtitles(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=True,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            tts_queue_max=3,
+            stop_join_timeout=0.2,
+            output_device_index=None,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            tts_engine=DummyTTSEngine(),  # type: ignore[arg-type]
+        )
+        first = pipeline.segment_store.add("first", "第一条")
+        second = pipeline.segment_store.add("second", "第二条")
+        pipeline._enqueue_stable_tts(first, "final")
+        pipeline._enqueue_stable_tts(second, "final")
+
+        dropped = pipeline.clear_tts_queue()
+
+        assert pipeline.tts_queue is not None
+        self.assertEqual(dropped, 2)
+        self.assertTrue(pipeline.tts_queue.empty())
+        self.assertEqual(len(pipeline.segment_store.entries()), 2)
+        self.assertEqual(logger.pipeline_metrics[-1].tts_dropped_count, 2)
+
+    def test_stop_current_tts_requests_engine_stop(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=True,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            tts_queue_max=3,
+            stop_join_timeout=0.2,
+            output_device_index=None,
+        )
+        logger = QueueLogger()
+        tts_engine = DummyTTSEngine()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            tts_engine=tts_engine,  # type: ignore[arg-type]
+        )
+        pipeline._tts_current_item = TTSWorkItem(segment_id="seg_1", text="正在播报")
+
+        stopped = pipeline.stop_current_tts()
+
+        self.assertTrue(stopped)
+        self.assertTrue(tts_engine.stopped)
+        self.assertTrue(any(metrics.stage == "tts_stop_requested" for metrics in logger.pipeline_metrics))
 
     def test_tts_worker_speaks_only_queued_stable_items(self) -> None:
         config = SimpleNamespace(
@@ -455,6 +628,45 @@ class PipelineQueueTests(unittest.TestCase):
 
         self.assertEqual(tts_engine.spoken, ["稳定译文"])
         self.assertTrue(any(metrics.stage == "tts_spoken" for metrics in logger.pipeline_metrics))
+        self.assertEqual(logger.pipeline_metrics[-1].tts_spoken_count, 1)
+        self.assertIsNotNone(logger.pipeline_metrics[-1].tts_ms)
+        self.assertEqual(logger.pipeline_metrics[-1].tts_current_text, "")
+        self.assertTrue(
+            any(
+                metrics.stage == "tts_running" and metrics.tts_current_text == "稳定译文"
+                for metrics in logger.pipeline_metrics
+            )
+        )
+
+    def test_tts_worker_counts_failures_without_raising(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=True,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            tts_queue_max=3,
+            stop_join_timeout=0.2,
+            output_device_index=None,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            tts_engine=FailingTTSEngine(),  # type: ignore[arg-type]
+        )
+        stable = pipeline.segment_store.add("hello", "稳定译文")
+        pipeline._enqueue_stable_tts(stable, "final")
+        assert pipeline.tts_queue is not None
+        pipeline.tts_queue.put(None)
+
+        pipeline._tts_worker()
+
+        self.assertTrue(any(metrics.stage == "tts_failed" for metrics in logger.pipeline_metrics))
+        self.assertEqual(logger.pipeline_metrics[-1].tts_failed_count, 1)
+        self.assertIsNotNone(logger.pipeline_metrics[-1].tts_ms)
 
 
 if __name__ == "__main__":

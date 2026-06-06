@@ -5,16 +5,24 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from openai import OpenAI
 from dotenv import load_dotenv
 
-from .config import AppConfig
-from .audio.devices import AudioDevice, classify_input_source, enumerate_devices, source_type_label
+from .config import AppConfig, PRESENTATION_MODES, normalize_presentation_mode, presentation_flags
+from .audio.devices import (
+    AudioDevice,
+    assess_crosstalk_risk,
+    classify_input_source,
+    classify_output_target,
+    enumerate_devices,
+    output_target_label,
+    source_type_label,
+)
 from .audio.metrics import AudioMetrics, PipelineMetrics, build_audio_metrics, pcm16_rms, rms_to_dbfs
 from .asr_presets import ASR_QUALITY_PRESETS, preset_values
-from .demo import apply_realtime_demo_settings
+from .demo import apply_realtime_demo_settings, apply_voice_demo_settings
 from .pipeline import InterpretationPipeline
 from .logging_utils import RichLogger
 from .transcription.engines import create_transcriber
@@ -34,7 +42,7 @@ from .languages import (
     normalize_language_code,
 )
 from .metrics import CompetitionMetricsState
-from .openai_models import TRANSLATION_MODELS
+from .openai_models import TTS_MODELS, TRANSLATION_MODELS
 from .revision_diff import build_inline_diff, changed_text
 from .scenario_presets import (
     SCENARIO_PRESET_LABELS,
@@ -50,6 +58,21 @@ from .__main__ import build_translator, build_tts_engine
 
 WHISPER_MODEL_OPTIONS = ("tiny", "base.en", "small", "medium")
 ASR_PROVIDER_OPTIONS = ("local_faster_whisper", "cloud_openai", "dashscope_realtime")
+TTS_PROVIDER_OPTIONS = ("openai", "edge-tts", "coqui")
+TTS_VOICE_OPTIONS = (
+    "alloy",
+    "verse",
+    "aria",
+    "zh-CN-XiaoxiaoNeural",
+    "zh-CN-YunxiNeural",
+    "zh-CN-XiaoyiNeural",
+    "zh-CN-YunjianNeural",
+)
+PRESENTATION_MODE_LABELS = {
+    "subtitle_only": "仅字幕",
+    "voice_only": "仅语音",
+    "subtitle_voice": "字幕+语音",
+}
 
 
 class GuiLogger(RichLogger):
@@ -63,6 +86,7 @@ class GuiLogger(RichLogger):
         status_callback,
         audio_metrics_callback,
         pipeline_metrics_callback,
+        subtitle_enabled_getter: Callable[[], bool] | None = None,
     ):
         super().__init__(log_file)
         self.log_widget = log_widget
@@ -72,6 +96,7 @@ class GuiLogger(RichLogger):
         self.status_callback = status_callback
         self.audio_metrics_callback = audio_metrics_callback
         self.pipeline_metrics_callback = pipeline_metrics_callback
+        self.subtitle_enabled_getter = subtitle_enabled_getter or (lambda: True)
         self.last_transcript = ""
 
     def log_text(self, message: str) -> None:
@@ -94,13 +119,21 @@ class GuiLogger(RichLogger):
         translated = str(translated or "")
         super().log_text(f"Translated: {translated}")
         action = "update" if status in {"partial", "final", "revised"} and segment_id else "append"
-        self.subtitle_callback(action, segment_id, source_text, translated, status)
-        if status == "partial":
-            self.status_callback("临时字幕已更新")
-        elif status == "final":
-            self.status_callback("最终字幕已更新")
+        if self.subtitle_enabled_getter():
+            self.subtitle_callback(action, segment_id, source_text, translated, status)
+            if status == "partial":
+                self.status_callback("临时字幕已更新")
+            elif status == "final":
+                self.status_callback("最终字幕已更新")
+            else:
+                self.status_callback("中文字幕已更新")
         else:
-            self.status_callback("中文字幕已更新")
+            if status == "partial":
+                self.status_callback("临时译文已生成，仅语音模式不显示字幕")
+            elif status == "final":
+                self.status_callback("稳定译文已生成，等待语音播报")
+            else:
+                self.status_callback("译文已更新，等待语音播报")
         self._append_text(self.log_widget, f"译文: {translated}\n")
 
     def log_revision(
@@ -116,7 +149,8 @@ class GuiLogger(RichLogger):
         revised_at: str = "",
     ) -> None:
         super().log_text(f"Revised: {translated_text}")
-        self.subtitle_callback("update", segment_id, source_text, translated_text, status)
+        if self.subtitle_enabled_getter():
+            self.subtitle_callback("update", segment_id, source_text, translated_text, status)
         self.revision_callback(
             {
                 "segment_id": segment_id,
@@ -225,7 +259,10 @@ class SimInterpGUI:
         self.asr_mode_var = tk.StringVar(value="ASR：等待启动")
         self.language_state_var = tk.StringVar(value=self._language_status_text())
         self.subtitle_language_var = tk.StringVar(value=self._subtitle_language_text())
+        self.presentation_mode_var = tk.StringVar(value=self._presentation_selection_label(self.config.presentation_mode))
+        self.presentation_state_var = tk.StringVar(value=self._presentation_status_text())
         self.tts_state_var = tk.StringVar(value="语音：关闭")
+        self.voice_demo_state_var = tk.StringVar(value="语音演示：待命")
         self.competition_latency_var = tk.StringVar(value="比赛延迟：首临时 -- / Final -- / 平均 --")
         self.competition_count_var = tk.StringVar(value="比赛统计：修正 0 / 术语 0 / 导出 0 / 片段 0")
         self.asr_health_var = tk.StringVar(value="ASR：等待启动")
@@ -253,9 +290,10 @@ class SimInterpGUI:
             show_source=self.config.subtitle_bilingual,
         )
         
-        self.input_devices, _ = enumerate_devices()
+        self.input_devices, self.output_devices = enumerate_devices()
         self.input_device_state_var.set(self._device_status_text())
         self._is_testing_microphone = False
+        self._is_testing_tts = False
         self._configure_styles()
 
         header = tk.Frame(self.root, bg="#102a43", height=74, bd=0, highlightthickness=1, highlightbackground="#0b1f33")
@@ -609,7 +647,9 @@ class SimInterpGUI:
                 self.queue_state_var,
                 self.asr_mode_var,
                 self.language_state_var,
+                self.presentation_state_var,
                 self.tts_state_var,
+                self.voice_demo_state_var,
                 self.competition_latency_var,
                 self.competition_count_var,
             )
@@ -670,9 +710,43 @@ class SimInterpGUI:
         )
         self.clear_subtitles_btn.pack(side=tk.LEFT, padx=(0, 8))
 
+        self.stop_tts_btn = tk.Button(
+            actions,
+            text="停止播报",
+            command=self.stop_current_tts,
+            state=tk.DISABLED,
+            bg="#e5e7eb",
+            fg="#64748b",
+            disabledforeground="#94a3b8",
+            activebackground="#fee2e2",
+            activeforeground="#991b1b",
+            relief="solid",
+            bd=1,
+            padx=10,
+            pady=8,
+        )
+        self.stop_tts_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.clear_tts_queue_btn = tk.Button(
+            actions,
+            text="清空播报",
+            command=self.clear_tts_queue,
+            state=tk.DISABLED,
+            bg="#e5e7eb",
+            fg="#64748b",
+            disabledforeground="#94a3b8",
+            activebackground="#f1f5f9",
+            activeforeground="#334155",
+            relief="solid",
+            bd=1,
+            padx=10,
+            pady=8,
+        )
+        self.clear_tts_queue_btn.pack(side=tk.LEFT, padx=(0, 8))
+
         self.demo_start_btn = tk.Button(
             actions,
-            text="演示收音",
+            text="字幕演示",
             command=self.start_demo_listening,
             bg="#0f766e",
             fg="#ffffff",
@@ -684,6 +758,21 @@ class SimInterpGUI:
             font=("", 10, "bold"),
         )
         self.demo_start_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.voice_demo_start_btn = tk.Button(
+            actions,
+            text="语音演示",
+            command=self.start_voice_demo_listening,
+            bg="#7c3aed",
+            fg="#ffffff",
+            activebackground="#6d28d9",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=16,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.voice_demo_start_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         self.start_btn = tk.Button(
             actions,
@@ -1137,8 +1226,17 @@ class SimInterpGUI:
         self.asr_correction_max_revisions_entry = entry(correction_card, self.asr_correction_max_revisions_var)
         add_field(correction_card, correction_row, "原文修正数", self.asr_correction_max_revisions_entry)
 
-        subtitle_card, subtitle_row = create_card("字幕设置")
+        subtitle_card, subtitle_row = create_card("呈现设置")
         subtitle_card.grid(row=2, column=1, sticky="new", padx=(8, 0), pady=(0, 16))
+
+        self.presentation_mode_combo = combo(
+            subtitle_card,
+            self.presentation_mode_var,
+            self._presentation_selection_labels(),
+            True,
+        )
+        self.presentation_mode_combo.bind("<<ComboboxSelected>>", self._on_presentation_mode_selected)
+        add_field(subtitle_card, subtitle_row, "呈现方式", self.presentation_mode_combo)
 
         self.subtitle_font_size_combo = combo(
             subtitle_card,
@@ -1163,16 +1261,69 @@ class SimInterpGUI:
         self.subtitle_top_check.config(command=self._apply_subtitle_options)
         add_check(subtitle_card, subtitle_row, self.subtitle_top_check)
 
-        self.stable_tts_var = tk.BooleanVar(value=self.config.enable_tts)
-        self.stable_tts_check = check(subtitle_card, "稳定译文播报", self.stable_tts_var)
-        add_check(subtitle_card, subtitle_row, self.stable_tts_check)
-
         self.tts_queue_max_var = tk.StringVar(value=str(getattr(self.config, "tts_queue_max", 3)))
         self.tts_queue_max_entry = entry(subtitle_card, self.tts_queue_max_var)
         add_field(subtitle_card, subtitle_row, "播报队列", self.tts_queue_max_entry)
 
+        voice_card, voice_row = create_card("语音设置", "#0f766e")
+        voice_card.grid(row=3, column=0, columnspan=2, sticky="new", padx=0, pady=(0, 16))
+
+        self.tts_provider_var = tk.StringVar(value=self.config.tts_provider)
+        self.tts_provider_combo = combo(voice_card, self.tts_provider_var, TTS_PROVIDER_OPTIONS, True)
+        add_field(voice_card, voice_row, "TTS Provider", self.tts_provider_combo)
+
+        self.tts_model_var = tk.StringVar(value=self.config.tts_model)
+        self.tts_model_combo = combo(voice_card, self.tts_model_var, list(TTS_MODELS))
+        add_field(voice_card, voice_row, "TTS 模型", self.tts_model_combo)
+
+        self.tts_voice_var = tk.StringVar(value=self.config.tts_voice)
+        self.tts_voice_combo = combo(voice_card, self.tts_voice_var, TTS_VOICE_OPTIONS)
+        add_field(voice_card, voice_row, "声音", self.tts_voice_combo)
+
+        self.tts_speed_var = tk.StringVar(value=str(self.config.tts_speed))
+        self.tts_speed_combo = combo(voice_card, self.tts_speed_var, ["0.75", "0.9", "1.0", "1.1", "1.25", "1.5"], True)
+        add_field(voice_card, voice_row, "语速", self.tts_speed_combo)
+
+        self.tts_speak_revisions_var = tk.BooleanVar(value=getattr(self.config, "tts_speak_revisions", False))
+        self.tts_speak_revisions_check = check(voice_card, "播报修正版", self.tts_speak_revisions_var)
+        add_check(voice_card, voice_row, self.tts_speak_revisions_check)
+
+        self.output_device_var = tk.StringVar(value=self._output_device_selection_label(self.config.output_device_index))
+        self.output_device_combo = combo(
+            voice_card,
+            self.output_device_var,
+            self._output_device_selection_labels(),
+            True,
+        )
+        add_field(voice_card, voice_row, "输出设备", self.output_device_combo)
+
+        voice_actions = tk.Frame(voice_card, bg="#fbfcf8")
+        voice_actions.grid(
+            row=voice_row["value"],
+            column=0,
+            columnspan=2,
+            sticky="e",
+            padx=18,
+            pady=(4, 14),
+        )
+        voice_row["value"] += 1
+        self.tts_test_btn = tk.Button(
+            voice_actions,
+            text="试听语音",
+            command=self.start_tts_test,
+            bg="#0f766e",
+            fg="#ffffff",
+            activebackground="#115e59",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=14,
+            pady=7,
+            font=("", 9, "bold"),
+        )
+        self.tts_test_btn.pack(side=tk.LEFT)
+
         terminology_card, terminology_row = create_card("术语表", "#2563eb")
-        terminology_card.grid(row=3, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 16))
+        terminology_card.grid(row=4, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 16))
         terminology_card.grid_rowconfigure(terminology_row["value"] + 3, weight=1)
 
         self.new_term_var = tk.StringVar()
@@ -1244,7 +1395,7 @@ class SimInterpGUI:
         self.terminology_preview.insert(tk.END, "术语表预览将显示在这里。")
 
         env_card, env_row = create_card("高级配置 / 环境变量", "#475569")
-        env_card.grid(row=4, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 16))
+        env_card.grid(row=5, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 16))
         env_card.grid_rowconfigure(env_row["value"], weight=1)
 
         self.env_text = scrolledtext.ScrolledText(
@@ -2491,6 +2642,40 @@ class SimInterpGUI:
         target = language_label(getattr(self.config, "translation_language", "zh"))
         return f"语言：{source} -> {target}"
 
+    def _presentation_label(self, mode: str | None = None) -> str:
+        normalized = normalize_presentation_mode(mode or getattr(self.config, "presentation_mode", "subtitle_only"))
+        return PRESENTATION_MODE_LABELS.get(normalized, "仅字幕")
+
+    def _presentation_selection_label(self, mode: str | None = None) -> str:
+        normalized = normalize_presentation_mode(mode or getattr(self.config, "presentation_mode", "subtitle_only"))
+        return f"{self._presentation_label(normalized)} ({normalized})"
+
+    def _presentation_selection_labels(self) -> list[str]:
+        return [self._presentation_selection_label(mode) for mode in PRESENTATION_MODES]
+
+    def _current_presentation_mode_code(self) -> str:
+        value = getattr(self, "presentation_mode_var", None)
+        raw = value.get() if value is not None else getattr(self.config, "presentation_mode", "subtitle_only")
+        return normalize_presentation_mode(raw, default="subtitle_only")
+
+    def _presentation_status_text(self) -> str:
+        return f"呈现：{self._presentation_label()}"
+
+    def _apply_presentation_mode(self) -> None:
+        mode = self._current_presentation_mode_code()
+        enable_subtitle, enable_tts = presentation_flags(mode)
+        self.config.presentation_mode = mode
+        self.config.enable_subtitle = enable_subtitle
+        self.config.enable_tts = enable_tts
+        self.presentation_mode_var.set(self._presentation_selection_label(mode))
+        self.presentation_state_var.set(self._presentation_status_text())
+        self.tts_state_var.set("语音：已开启，等待稳定译文" if enable_tts else "语音：关闭")
+        if not enable_subtitle:
+            self.subtitle_window.close()
+
+    def _on_presentation_mode_selected(self, _event=None) -> None:
+        self._apply_presentation_mode()
+
     def _subtitle_language_text(self) -> str:
         return f"输入：{language_label(getattr(self.config, 'input_language', 'en'))}"
 
@@ -2514,6 +2699,44 @@ class SimInterpGUI:
             if device.index == selected_index:
                 return device
         return None
+
+    def _output_device_selection_labels(self) -> list[str]:
+        labels = ["默认输出设备"]
+        labels.extend(f"{device.index}: {device.name}" for device in self.output_devices)
+        return labels
+
+    def _output_device_selection_label(self, selected_index: int | None) -> str:
+        if selected_index is None:
+            return "默认输出设备"
+        for device in self.output_devices:
+            if device.index == selected_index:
+                return f"{device.index}: {device.name}"
+        return "默认输出设备"
+
+    def _current_output_device_index(self) -> int | None:
+        value = getattr(self, "output_device_var", None)
+        raw = value.get().strip() if value is not None else ""
+        if not raw or raw == "默认输出设备":
+            return None
+        try:
+            return int(raw.split(":", 1)[0])
+        except (ValueError, IndexError):
+            return None
+
+    def _selected_output_device(self) -> AudioDevice | None:
+        selected_index = self._current_output_device_index()
+        if selected_index is None:
+            return None
+        for device in self.output_devices:
+            if device.index == selected_index:
+                return device
+        return None
+
+    def _current_output_target_type(self) -> str:
+        selected = self._selected_output_device()
+        if selected is None:
+            return classify_output_target(None, is_default=True)
+        return classify_output_target(selected.name)
 
     def _device_status_text(self, metrics: AudioMetrics | None = None) -> str:
         if metrics is not None and metrics.device_name:
@@ -2569,6 +2792,8 @@ class SimInterpGUI:
                 parts.append(f"ASR {metrics.asr_ms:.0f}ms")
             if metrics.translation_ms is not None:
                 parts.append(f"翻译 {metrics.translation_ms:.0f}ms")
+            if metrics.tts_ms is not None:
+                parts.append(f"TTS {metrics.tts_ms:.0f}ms")
             if metrics.total_ms is not None:
                 parts.append(f"总延迟 {metrics.total_ms / 1000:.1f}s")
             latency_text = "耗时：" + (" / ".join(parts) if parts else "等待数据")
@@ -2591,7 +2816,19 @@ class SimInterpGUI:
             if metrics.demo_status:
                 self.demo_health_var.set(f"演示：{metrics.demo_status}")
             if metrics.tts_status:
-                self.tts_state_var.set(f"语音：{metrics.tts_status} / 队列 {metrics.tts_queue}")
+                current_text = self._short_status_text(metrics.tts_current_text, 24)
+                current = f" / 当前：{current_text}" if current_text else ""
+                self.tts_state_var.set(
+                    "语音：{status} / 队列 {queue} / 已播 {spoken} / 丢弃 {dropped} / 失败 {failed}{current}".format(
+                        status=metrics.tts_status,
+                        queue=metrics.tts_queue,
+                        spoken=metrics.tts_spoken_count,
+                        dropped=metrics.tts_dropped_count,
+                        failed=metrics.tts_failed_count,
+                        current=current,
+                    )
+                )
+                self.voice_demo_state_var.set(f"语音演示：{self._voice_demo_stage_label(metrics)}")
             self._render_competition_metrics(snapshot)
         self.root.after(0, _update)
 
@@ -2610,6 +2847,7 @@ class SimInterpGUI:
         self.asr_mode_var.set("ASR：等待启动")
         self.language_state_var.set(self._language_status_text())
         self.subtitle_language_var.set(self._subtitle_language_text())
+        self.presentation_state_var.set(self._presentation_status_text())
         self.asr_health_var.set("ASR：等待启动")
         self.translation_health_var.set("翻译：等待启动")
         self.mic_health_var.set("麦克风：等待启动")
@@ -2618,6 +2856,7 @@ class SimInterpGUI:
             "演示：已启用" if getattr(self.config, "demo_mode", False) else "演示：未启用"
         )
         self.tts_state_var.set("语音：已开启，等待稳定译文" if self.config.enable_tts else "语音：关闭")
+        self.voice_demo_state_var.set("语音演示：待命" if self.config.enable_tts else "语音演示：关闭")
         self._render_competition_metrics(self.competition_metrics.snapshot())
 
     def _render_competition_metrics(self, snapshot) -> None:
@@ -2625,15 +2864,19 @@ class SimInterpGUI:
         final_latency = self._format_ms(snapshot.latest_final_ms)
         average_latency = self._format_ms(snapshot.average_total_ms)
         translation_ms = self._format_ms(snapshot.latest_translation_ms)
+        tts_ms = self._format_ms(snapshot.latest_tts_ms)
         self.competition_latency_var.set(
-            f"比赛延迟：首临时 {first_partial} / Final {final_latency} / 翻译 {translation_ms} / 平均 {average_latency}"
+            f"比赛延迟：首临时 {first_partial} / Final {final_latency} / 翻译 {translation_ms} / TTS {tts_ms} / 平均 {average_latency}"
         )
         self.competition_count_var.set(
-            "比赛统计：修正 {corrections} / 术语 {terms} / 导出 {exports} / 片段 {segments}".format(
+            "比赛统计：修正 {corrections} / 术语 {terms} / 导出 {exports} / 片段 {segments} / 语音已播 {spoken} / 丢弃 {dropped} / 失败 {failed}".format(
                 corrections=snapshot.correction_count,
                 terms=snapshot.terminology_hit_count,
                 exports=snapshot.exported_segment_count,
                 segments=snapshot.stable_segment_count,
+                spoken=snapshot.tts_spoken_count,
+                dropped=snapshot.tts_dropped_count,
+                failed=snapshot.tts_failed_count,
             )
         )
 
@@ -2643,6 +2886,28 @@ class SimInterpGUI:
         if value >= 1000:
             return f"{value / 1000:.1f}s"
         return f"{value:.0f}ms"
+
+    def _short_status_text(self, text: str, max_chars: int = 24) -> str:
+        compact = re.sub(r"\s+", " ", text or "").strip()
+        if len(compact) <= max_chars:
+            return compact
+        return compact[: max(0, max_chars - 1)] + "..."
+
+    def _voice_demo_stage_label(self, metrics: PipelineMetrics) -> str:
+        status_text = metrics.tts_status
+        if metrics.stage == "tts_failed" or "失败" in status_text or "错误" in status_text:
+            return "失败"
+        if metrics.stage == "tts_running":
+            return "生成/播放中"
+        if metrics.stage == "tts_queued" or "加入语音播报队列" in status_text:
+            return "生成中"
+        if metrics.stage == "tts_dropped" or "队列已满" in status_text or "积压" in status_text:
+            return "队列积压"
+        if metrics.stage == "tts_spoken" or "播报完成" in status_text:
+            return "待命"
+        if "关闭" in status_text:
+            return "关闭"
+        return "待命"
 
     def start_microphone_test(self) -> None:
         if self.pipeline is not None:
@@ -2717,6 +2982,49 @@ class SimInterpGUI:
                 self.mic_test_btn.config(state=tk.NORMAL, text="测试麦克风")
             self.root.after(0, _restore_button)
 
+    def start_tts_test(self) -> None:
+        if self.pipeline is not None:
+            self._set_status("监听运行中，停止后可试听语音")
+            return
+        if self._is_testing_tts:
+            return
+        if not self._apply_tts_options():
+            return
+        self._is_testing_tts = True
+        self.tts_test_btn.config(state=tk.DISABLED, text="试听中")
+        self._set_status("正在试听语音...")
+        threading.Thread(target=self._tts_test_worker, daemon=True).start()
+
+    def _tts_test_worker(self) -> None:
+        original_enable_tts = self.config.enable_tts
+        try:
+            self.config.enable_tts = True
+            client = OpenAI(api_key=self.config.api_key, base_url=self.config.base_url)
+            tts_engine = build_tts_engine(self.config, client)
+            if tts_engine is None:
+                raise RuntimeError("当前 TTS 配置未能创建语音引擎。")
+            tts_engine.speak("语音播报测试成功。", self.config.output_device_index)
+        except Exception as error:
+            message = friendly_error_message(error, context="语音试听")
+            self.root.after(0, lambda: self._finish_tts_test_error(message))
+            return
+        finally:
+            self.config.enable_tts = original_enable_tts
+        self.root.after(0, self._finish_tts_test_success)
+
+    def _finish_tts_test_success(self) -> None:
+        self._is_testing_tts = False
+        self.tts_test_btn.config(state=tk.NORMAL, text="试听语音")
+        self._set_status("语音试听完成")
+
+    def _finish_tts_test_error(self, message: str) -> None:
+        self._is_testing_tts = False
+        self.tts_test_btn.config(state=tk.NORMAL, text="试听语音")
+        self.log_area.insert(tk.END, f"语音试听失败：{message}\n")
+        self.log_area.see(tk.END)
+        self._set_status(f"语音试听失败：{message}")
+        messagebox.showerror("语音试听失败", message)
+
     def _set_pause_ready(self) -> None:
         if self.pipeline is None:
             return
@@ -2753,6 +3061,37 @@ class SimInterpGUI:
             activebackground="#d1d5db",
             activeforeground="#374151",
         )
+
+    def _set_tts_controls_running(self, enabled: bool) -> None:
+        state = tk.NORMAL if enabled else tk.DISABLED
+        self.stop_tts_btn.config(
+            state=state,
+            bg="#fff7ed" if enabled else "#e5e7eb",
+            fg="#9a3412" if enabled else "#64748b",
+        )
+        self.clear_tts_queue_btn.config(
+            state=state,
+            bg="#f8fafc" if enabled else "#e5e7eb",
+            fg="#334155" if enabled else "#64748b",
+        )
+
+    def _set_tts_controls_disabled(self) -> None:
+        self.stop_tts_btn.config(state=tk.DISABLED, bg="#e5e7eb", fg="#64748b")
+        self.clear_tts_queue_btn.config(state=tk.DISABLED, bg="#e5e7eb", fg="#64748b")
+
+    def stop_current_tts(self) -> None:
+        if self.pipeline is None:
+            self._set_status("语音播报尚未启动")
+            return
+        stopped = self.pipeline.stop_current_tts()
+        self._set_status("已请求停止当前播报" if stopped else "当前没有正在播报的译文")
+
+    def clear_tts_queue(self) -> None:
+        if self.pipeline is None:
+            self._set_status("语音播报尚未启动")
+            return
+        dropped = self.pipeline.clear_tts_queue()
+        self._set_status(f"已清空 {dropped} 条待播译文" if dropped else "播报队列为空")
 
     def _get_subtitle_font_size(self) -> int:
         return max(12, min(36, int(self.subtitle_font_size_var.get())))
@@ -2801,8 +3140,13 @@ class SimInterpGUI:
         self.partial_window_seconds_var.set(str(preset.partial_window_seconds))
         self.partial_update_interval_ms_var.set(str(preset.partial_update_interval_ms))
 
-    def _apply_realtime_demo_controls(self) -> None:
-        settings = apply_realtime_demo_settings(self.config)
+    def _apply_realtime_demo_controls(self, *, voice: bool = False) -> None:
+        settings = apply_voice_demo_settings(self.config) if voice else apply_realtime_demo_settings(self.config)
+        if not voice:
+            self.config.presentation_mode = "subtitle_only"
+            self.config.enable_subtitle = True
+            self.config.enable_tts = False
+            self.config.enable_translation = True
         self.scenario_preset_var.set(scenario_label(settings.scenario_preset))
         self.asr_provider_var.set(settings.asr_provider)
         self.input_lang_var.set(language_selection_label(settings.input_language))
@@ -2819,6 +3163,11 @@ class SimInterpGUI:
         self.streaming_asr_var.set(settings.streaming_asr_enabled)
         self.whisper_internal_vad_var.set(settings.whisper_internal_vad)
         self.asr_correction_var.set(settings.asr_correction_enabled)
+        self.presentation_mode_var.set(self._presentation_selection_label(self.config.presentation_mode))
+        self.tts_provider_var.set(self.config.tts_provider)
+        self.tts_voice_var.set(self.config.tts_voice)
+        self.tts_speed_var.set(str(self.config.tts_speed))
+        self.tts_queue_max_var.set(str(self.config.tts_queue_max))
         self.cloud_asr_model_var.set(self.config.dashscope_asr_model or "qwen3-asr-flash-realtime")
         self.cloud_asr_base_url_var.set(
             self.config.dashscope_asr_base_url or "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
@@ -2827,8 +3176,46 @@ class SimInterpGUI:
         self.partial_window_seconds_var.set(str(self.config.partial_window_seconds))
         self.partial_update_interval_ms_var.set(str(self.config.partial_update_interval_ms))
         self.asr_mode_var.set("ASR：演示配置 / 技术分享模式")
-        self.demo_health_var.set("演示：真实麦克风演示")
+        self.demo_health_var.set("演示：语音演示配置" if voice else "演示：字幕演示配置")
+        self.voice_demo_state_var.set("语音演示：待命" if voice else "语音演示：关闭")
         self._refresh_language_display()
+
+    def _validate_voice_demo_start(self) -> bool:
+        if not self.output_devices:
+            messagebox.showerror("错误", "未检测到可用输出设备，无法启动语音演示。")
+            self._set_status("语音演示需要可用输出设备")
+            return False
+        if self.config.tts_provider not in TTS_PROVIDER_OPTIONS:
+            messagebox.showerror("错误", f"不支持的 TTS Provider：{self.config.tts_provider}")
+            self._set_status("语音演示 TTS Provider 不可用")
+            return False
+        input_device = self._selected_input_device()
+        input_source = input_device.source_type if input_device is not None else "unknown"
+        output_target = self._current_output_target_type()
+        risk = assess_crosstalk_risk(
+            input_source_type=input_source,
+            output_target_type=output_target,
+            presentation_mode=self._current_presentation_mode_code(),
+        )
+        if risk.level == "none":
+            return True
+        input_label = source_type_label(input_source)
+        output_label = output_target_label(output_target)
+        prompt = (
+            f"{risk.message}\n\n"
+            f"输入：{input_label}\n"
+            f"输出：{output_label}\n\n"
+            f"{risk.recommendation}"
+        )
+        if risk.requires_confirmation:
+            confirmed = messagebox.askyesno("防串音确认", f"{prompt}\n\n确认继续语音演示吗？")
+            if not confirmed:
+                self._set_status("已取消语音演示：未确认串音风险")
+                self.voice_demo_state_var.set("语音演示：已取消")
+                return False
+        else:
+            messagebox.showinfo("防串音提示", prompt)
+        return True
 
     def start_demo_listening(self) -> None:
         if self.pipeline is not None:
@@ -2838,8 +3225,25 @@ class SimInterpGUI:
             messagebox.showerror("错误", "演示收音需要可用的麦克风或输入设备。")
             self._set_status("演示收音需要麦克风或输入设备")
             return
-        self._apply_realtime_demo_controls()
-        self._set_status("演示配置已加载，正在使用麦克风实时收音...")
+        self._apply_realtime_demo_controls(voice=False)
+        self._set_status("字幕演示配置已加载，正在使用麦克风实时收音...")
+        self.start_listening()
+
+    def start_voice_demo_listening(self) -> None:
+        if self.pipeline is not None:
+            self._set_status("监听运行中，停止后可重新开始语音演示")
+            return
+        if self._selected_input_device() is None:
+            messagebox.showerror("错误", "语音演示需要可用的麦克风或输入设备。")
+            self._set_status("语音演示需要麦克风或输入设备")
+            return
+        self._apply_realtime_demo_controls(voice=True)
+        if not self._apply_tts_options():
+            self._set_status("语音演示 TTS 配置无效")
+            return
+        if not self._validate_voice_demo_start():
+            return
+        self._set_status("语音演示配置已加载，正在使用麦克风实时收音...")
         self.start_listening()
 
     def _get_terminology_path(self) -> Path | None:
@@ -3051,16 +3455,30 @@ class SimInterpGUI:
     def _apply_tts_options(self) -> bool:
         try:
             queue_max = max(1, int(self.tts_queue_max_var.get()))
+            speed = max(0.25, min(4.0, float(self.tts_speed_var.get())))
         except ValueError:
-            self.log_area.insert(tk.END, "错误：播报队列上限格式无效。\n")
+            self.log_area.insert(tk.END, "错误：播报队列上限或语速格式无效。\n")
             self.log_area.see(tk.END)
             return False
-        self.config.enable_tts = bool(self.stable_tts_var.get())
+        provider = self.tts_provider_var.get().strip() or "openai"
+        if provider not in TTS_PROVIDER_OPTIONS:
+            self.log_area.insert(tk.END, f"错误：不支持的 TTS Provider：{provider}\n")
+            self.log_area.see(tk.END)
+            return False
+        self.config.tts_provider = provider
+        self.config.tts_model = self.tts_model_var.get().strip() or self.config.tts_model
+        self.config.tts_voice = self.tts_voice_var.get().strip() or self.config.tts_voice
+        self.config.tts_speed = speed
+        self.config.output_device_index = self._current_output_device_index()
         self.config.tts_queue_max = queue_max
-        self.tts_state_var.set("语音：已开启，等待稳定译文" if self.config.enable_tts else "语音：关闭")
+        self.config.tts_speak_revisions = bool(self.tts_speak_revisions_var.get())
+        self._apply_presentation_mode()
         return True
 
     def open_subtitle_window(self):
+        if self._current_presentation_mode_code() == "voice_only":
+            self._set_status("仅语音模式不打开字幕窗")
+            return
         if not self._apply_subtitle_options():
             return
         self.subtitle_window.open()
@@ -3408,6 +3826,9 @@ class SimInterpGUI:
         translated_text: str,
         status: str = "translated",
     ) -> None:
+        if not getattr(self.config, "enable_subtitle", True):
+            return
+
         def _update():
             if action == "update":
                 self.subtitle_buffer.update(segment_id, source_text, translated_text, status)
@@ -3442,7 +3863,7 @@ class SimInterpGUI:
         self.config.openai_model = self.translation_model_var.get()
         self.config.whisper_device = self.device_var.get()
         self.config.enable_translation = True
-        self.config.enable_subtitle = True
+        self._apply_presentation_mode()
         if not self._apply_asr_options():
             return
         if not self._apply_tts_options():
@@ -3460,6 +3881,7 @@ class SimInterpGUI:
         self.start_btn.config(state=tk.DISABLED)
         self.mic_test_btn.config(state=tk.DISABLED)
         self.demo_start_btn.config(state=tk.DISABLED)
+        self.voice_demo_start_btn.config(state=tk.DISABLED)
         self._set_pause_disabled()
         self.stop_btn.config(
             bg="#dc2626",
@@ -3476,6 +3898,7 @@ class SimInterpGUI:
         self.cloud_asr_model_entry.config(state=tk.DISABLED)
         self.cloud_asr_base_url_entry.config(state=tk.DISABLED)
         self.translation_model_combo.config(state=tk.DISABLED)
+        self.presentation_mode_combo.config(state=tk.DISABLED)
         self.topic_entry.config(state=tk.DISABLED)
         self.terminology_path_entry.config(state=tk.DISABLED)
         self.whisper_initial_prompt_entry.config(state=tk.DISABLED)
@@ -3502,8 +3925,15 @@ class SimInterpGUI:
         self.asr_correction_check.config(state=tk.DISABLED)
         self.asr_correction_window_combo.config(state=tk.DISABLED)
         self.asr_correction_max_revisions_entry.config(state=tk.DISABLED)
-        self.stable_tts_check.config(state=tk.DISABLED)
+        self.tts_provider_combo.config(state=tk.DISABLED)
+        self.tts_model_combo.config(state=tk.DISABLED)
+        self.tts_voice_combo.config(state=tk.DISABLED)
+        self.tts_speed_combo.config(state=tk.DISABLED)
+        self.output_device_combo.config(state=tk.DISABLED)
+        self.tts_test_btn.config(state=tk.DISABLED)
         self.tts_queue_max_entry.config(state=tk.DISABLED)
+        self.tts_speak_revisions_check.config(state=tk.DISABLED)
+        self._set_tts_controls_running(self.config.enable_tts)
         
         # Clear subtitle and log areas
         self.subtitle_buffer.clear()
@@ -3536,6 +3966,7 @@ class SimInterpGUI:
                 self._set_status,
                 self._on_audio_metrics,
                 self._on_pipeline_metrics,
+                subtitle_enabled_getter=lambda: self.config.enable_subtitle,
             )
             logger.log_text("开始初始化...")
             
@@ -3578,7 +4009,16 @@ class SimInterpGUI:
             logger.log_text("转录模型已加载。")
 
             translator = build_translator(self.config, client, terminology)
-            tts_engine = build_tts_engine(self.config, client)
+            try:
+                tts_engine = build_tts_engine(self.config, client)
+            except Exception as error:
+                if self.config.enable_tts:
+                    message = friendly_error_message(error, context="语音演示")
+                    logger.log_provider_health(
+                        ProviderHealth(name="tts", status="error", message=message, last_error=str(error))
+                    )
+                    raise RuntimeError(f"TTS Provider 不可用：{message}") from error
+                raise
 
             self.pipeline = InterpretationPipeline(
                 config=self.config,
@@ -3650,6 +4090,7 @@ class SimInterpGUI:
         self.start_btn.config(state=tk.NORMAL, bg="#2563eb", fg="#ffffff")
         self.mic_test_btn.config(state=tk.NORMAL, text="测试麦克风")
         self.demo_start_btn.config(state=tk.NORMAL)
+        self.voice_demo_start_btn.config(state=tk.NORMAL)
         self._set_pause_disabled()
         self.stop_btn.config(
             state=tk.DISABLED,
@@ -3667,6 +4108,7 @@ class SimInterpGUI:
         self.cloud_asr_model_entry.config(state=tk.NORMAL)
         self.cloud_asr_base_url_entry.config(state=tk.NORMAL)
         self.translation_model_combo.config(state=tk.NORMAL)
+        self.presentation_mode_combo.config(state="readonly")
         self.topic_entry.config(state=tk.NORMAL)
         self.terminology_path_entry.config(state=tk.NORMAL)
         self.whisper_initial_prompt_entry.config(state=tk.NORMAL)
@@ -3693,8 +4135,15 @@ class SimInterpGUI:
         self.asr_correction_check.config(state=tk.NORMAL)
         self.asr_correction_window_combo.config(state="readonly")
         self.asr_correction_max_revisions_entry.config(state=tk.NORMAL)
-        self.stable_tts_check.config(state=tk.NORMAL)
+        self.tts_provider_combo.config(state="readonly")
+        self.tts_model_combo.config(state=tk.NORMAL)
+        self.tts_voice_combo.config(state=tk.NORMAL)
+        self.tts_speed_combo.config(state="readonly")
+        self.output_device_combo.config(state="readonly")
+        self.tts_test_btn.config(state=tk.NORMAL, text="试听语音")
         self.tts_queue_max_entry.config(state=tk.NORMAL)
+        self.tts_speak_revisions_check.config(state=tk.NORMAL)
+        self._set_tts_controls_disabled()
 
 def run_gui(config: AppConfig):
     root = tk.Tk()

@@ -28,6 +28,11 @@ class RealtimeDemoSettings:
     asr_correction_enabled: bool = True
     topic: str = DEMO_TOPIC
     whisper_initial_prompt: str = DEMO_ASR_PROMPT
+    voice_presentation_mode: str = "subtitle_voice"
+    voice_tts_provider: str = "edge-tts"
+    voice_tts_voice: str = "zh-CN-XiaoxiaoNeural"
+    voice_tts_speed: float = 1.0
+    voice_tts_queue_max: int = 3
 
 
 REALTIME_DEMO_SETTINGS = RealtimeDemoSettings()
@@ -56,4 +61,19 @@ def apply_realtime_demo_settings(config: Any) -> RealtimeDemoSettings:
     config.asr_correction_enabled = settings.asr_correction_enabled
     config.topic = settings.topic
     config.whisper_initial_prompt = settings.whisper_initial_prompt
+    return settings
+
+
+def apply_voice_demo_settings(config: Any) -> RealtimeDemoSettings:
+    """Apply the competition preset for subtitle plus Chinese speech output."""
+
+    settings = apply_realtime_demo_settings(config)
+    config.presentation_mode = settings.voice_presentation_mode
+    config.enable_subtitle = True
+    config.enable_tts = True
+    config.enable_translation = True
+    config.tts_provider = settings.voice_tts_provider
+    config.tts_voice = settings.voice_tts_voice
+    config.tts_speed = settings.voice_tts_speed
+    config.tts_queue_max = settings.voice_tts_queue_max
     return settings

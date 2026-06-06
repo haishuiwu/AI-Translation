@@ -16,6 +16,14 @@ class AudioDevice:
     source_type: str = "unknown"
 
 
+@dataclass(frozen=True, slots=True)
+class CrosstalkRisk:
+    level: str
+    requires_confirmation: bool
+    message: str
+    recommendation: str
+
+
 SYSTEM_SOURCE_TOKENS = (
     "stereo mix",
     "what u hear",
@@ -44,6 +52,25 @@ VIRTUAL_SOURCE_TOKENS = (
     "音频线",
 )
 MICROPHONE_SOURCE_TOKENS = ("microphone", "mic", "麦克风", "话筒", "array")
+HEADPHONE_OUTPUT_TOKENS = (
+    "headphone",
+    "headphones",
+    "headset",
+    "earphone",
+    "earbuds",
+    "耳机",
+    "头戴式",
+)
+SPEAKER_OUTPUT_TOKENS = (
+    "speaker",
+    "speakers",
+    "扬声器",
+    "喇叭",
+    "realtek",
+    "monitor",
+    "display audio",
+    "hdmi",
+)
 
 
 def classify_input_source(name: str) -> str:
@@ -57,6 +84,55 @@ def classify_input_source(name: str) -> str:
     return "unknown"
 
 
+def classify_output_target(name: str | None, *, is_default: bool = False) -> str:
+    if is_default:
+        return "speaker"
+    lowered = (name or "").lower()
+    if any(token in lowered for token in VIRTUAL_SOURCE_TOKENS):
+        return "virtual"
+    if any(token in lowered for token in HEADPHONE_OUTPUT_TOKENS):
+        return "headphones"
+    if any(token in lowered for token in SPEAKER_OUTPUT_TOKENS):
+        return "speaker"
+    return "unknown"
+
+
+def assess_crosstalk_risk(
+    *,
+    input_source_type: str,
+    output_target_type: str,
+    presentation_mode: str,
+) -> CrosstalkRisk:
+    mode = (presentation_mode or "subtitle_only").strip()
+    if mode == "subtitle_only":
+        return CrosstalkRisk(
+            level="none",
+            requires_confirmation=False,
+            message="仅字幕模式不会播放语音。",
+            recommendation="无需防串音确认。",
+        )
+    if input_source_type == "microphone" and output_target_type == "speaker":
+        return CrosstalkRisk(
+            level="high",
+            requires_confirmation=True,
+            message="当前输入像普通麦克风，输出像扬声器，中文播报可能被麦克风再次收入。",
+            recommendation="建议佩戴耳机、降低扬声器音量、使用定向麦克风，或改用系统/虚拟音频输入。",
+        )
+    if input_source_type in {"system", "virtual"} and output_target_type == "speaker":
+        return CrosstalkRisk(
+            level="medium",
+            requires_confirmation=False,
+            message="当前输入更像系统/虚拟音频，扬声器输出通常不会直接回灌到输入链路。",
+            recommendation="仍建议控制扬声器音量，避免现场回声影响演示。",
+        )
+    return CrosstalkRisk(
+        level="low",
+        requires_confirmation=False,
+        message="当前输入/输出组合串音风险较低。",
+        recommendation="语音演示可以继续，比赛现场建议优先使用耳机或独立输出设备。",
+    )
+
+
 def source_type_label(source_type: str) -> str:
     return {
         "microphone": "麦克风",
@@ -64,6 +140,15 @@ def source_type_label(source_type: str) -> str:
         "virtual": "虚拟声卡",
         "unknown": "未知输入",
     }.get(source_type, "未知输入")
+
+
+def output_target_label(output_target_type: str) -> str:
+    return {
+        "speaker": "扬声器",
+        "headphones": "耳机",
+        "virtual": "虚拟输出",
+        "unknown": "未知输出",
+    }.get(output_target_type, "未知输出")
 
 
 def enumerate_devices() -> Tuple[List[AudioDevice], List[AudioDevice]]:

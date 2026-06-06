@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from typing import Optional, Protocol
 
 import pyaudio
@@ -8,11 +9,34 @@ from openai import OpenAI
 
 class TTSEngineProtocol(Protocol):
     def speak(self, text: str, output_device_index: Optional[int]) -> None: ...
+    def stop(self) -> None: ...
 
-class OpenAITTSEngine:
+
+class StoppableTTSEngine:
+    def __init__(self) -> None:
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def _prepare_playback(self) -> None:
+        self._stop_event.clear()
+
+    def _stop_requested(self) -> bool:
+        return self._stop_event.is_set()
+
+    def _write_stream(self, stream, audio_data: bytes, chunk_size: int = 4096) -> None:
+        for offset in range(0, len(audio_data), chunk_size):
+            if self._stop_requested():
+                break
+            stream.write(audio_data[offset : offset + chunk_size])
+
+
+class OpenAITTSEngine(StoppableTTSEngine):
     """Stream OpenAI text-to-speech audio through PyAudio."""
 
     def __init__(self, client: OpenAI, model: str, voice: str, speed: float) -> None:
+        super().__init__()
         self.client = client
         self.model = model
         self.voice = voice
@@ -22,6 +46,7 @@ class OpenAITTSEngine:
         if not text:
             return
 
+        self._prepare_playback()
         audio_interface = pyaudio.PyAudio()
         stream = None
         try:
@@ -63,6 +88,8 @@ class OpenAITTSEngine:
                 # Actually, the error happens at audio_interface.open(), BEFORE we write data.
                 
                 for chunk in response.iter_bytes(chunk_size=1024):
+                    if self._stop_requested():
+                        break
                     if stream:
                          stream.write(chunk)
         except OSError as e:
@@ -131,7 +158,7 @@ class OpenAITTSEngine:
                      else:
                          raise
                  
-                 stream.write(audio_data_resampled)
+                 self._write_stream(stream, audio_data_resampled)
              else:
                  raise
         except Exception:
@@ -143,10 +170,11 @@ class OpenAITTSEngine:
                 stream.close()
             audio_interface.terminate()
 
-class CoquiTTSEngine:
+class CoquiTTSEngine(StoppableTTSEngine):
     """Local TTS using Coqui TTS."""
     
     def __init__(self, model_name: str = "tts_models/multilingual/multi-dataset/xtts_v2", speaker: Optional[str] = None, speed: float = 1.0):
+        super().__init__()
         try:
             from TTS.api import TTS
         except ImportError as exc:
@@ -180,6 +208,7 @@ class CoquiTTSEngine:
     def speak(self, text: str, output_device_index: Optional[int]) -> None:
         if not text:
             return
+        self._prepare_playback()
             
         # Coqui TTS generation (returns raw wav data usually, or we save to file/stream)
         # For low latency, we want streaming, but standard Coqui API is often file-based or full-gen.
@@ -241,7 +270,7 @@ class CoquiTTSEngine:
                     output=True,
                     output_device_index=output_device_index,
                 )
-                stream.write(audio_data)
+                self._write_stream(stream, audio_data)
             except OSError as e:
                 # Handle "Invalid sample rate" error (Errno -9997) by resampling
                 # Also handle -9999 "Unanticipated host error" which often happens with invalid sample rates on WASAPI
@@ -283,7 +312,7 @@ class CoquiTTSEngine:
                             )
                         else:
                             raise
-                    stream.write(audio_data)
+                    self._write_stream(stream, audio_data)
                 else:
                     raise
         except Exception:
@@ -294,16 +323,18 @@ class CoquiTTSEngine:
                 stream.close()
             audio_interface.terminate()
 
-class EdgeTTSEngine:
+class EdgeTTSEngine(StoppableTTSEngine):
     """Microsoft Edge TTS engine."""
 
     def __init__(self, voice: str = "en-US-AriaNeural", speed: float = 1.0) -> None:
+        super().__init__()
         self.voice = voice
         self.speed = speed
 
     def speak(self, text: str, output_device_index: Optional[int]) -> None:
         if not text:
             return
+        self._prepare_playback()
 
         try:
             import edge_tts
@@ -372,7 +403,8 @@ class EdgeTTSEngine:
                 audio_data = decoded.samples
                 if hasattr(audio_data, "tobytes"):
                      audio_data = audio_data.tobytes()
-                stream.write(audio_data)
+                if not self._stop_requested():
+                    self._write_stream(stream, audio_data)
             except OSError as e:
                  # Handle "Invalid sample rate" error (Errno -9997) or "Unanticipated host error" (-9999) by resampling
                 if e.errno == -9997 or e.errno == -9999 or "Invalid sample rate" in str(e) or "Unanticipated host error" in str(e):
@@ -422,7 +454,7 @@ class EdgeTTSEngine:
                             )
                         else:
                             raise
-                    stream.write(audio_data_resampled)
+                    self._write_stream(stream, audio_data_resampled)
                 else:
                     raise
         except Exception:
