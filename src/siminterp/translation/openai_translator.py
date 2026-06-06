@@ -7,6 +7,7 @@ from typing import Any, Sequence
 from openai import OpenAI
 
 from ..dictionary import TranslationTerminology, format_terminology_for_prompt
+from ..languages import language_prompt_name
 from ..openai_models import RESPONSES_ONLY_MODELS
 from ..scenario_presets import scenario_values
 
@@ -18,9 +19,17 @@ class OpenAITranslator:
     temperature: float = 0.0
     scenario_preset: str = "general"
     terminology: TranslationTerminology = field(default_factory=TranslationTerminology)
+    source_language: str = "en"
 
-    def translate(self, sentence: str, target_language: str, previous_chunks: Sequence[str], topic: str) -> str:
-        user_prompt = self._build_prompt(sentence, target_language, previous_chunks, topic)
+    def translate(
+        self,
+        sentence: str,
+        target_language: str,
+        previous_chunks: Sequence[str],
+        topic: str,
+        source_language: str = "",
+    ) -> str:
+        user_prompt = self._build_prompt(sentence, target_language, previous_chunks, topic, source_language)
         if self.model in RESPONSES_ONLY_MODELS:
             return self._translate_with_responses(user_prompt)
         return self._translate_with_chat_completions(user_prompt)
@@ -31,8 +40,9 @@ class OpenAITranslator:
         target_language: str,
         previous_chunks: Sequence[str],
         topic: str,
+        source_language: str = "",
     ) -> str:
-        user_prompt = self._build_revision_prompt(segments, target_language, previous_chunks, topic)
+        user_prompt = self._build_revision_prompt(segments, target_language, previous_chunks, topic, source_language)
         if self.model in RESPONSES_ONLY_MODELS:
             return self._request_revisions_with_responses(user_prompt)
         return self._request_revisions_with_chat_completions(user_prompt)
@@ -42,8 +52,9 @@ class OpenAITranslator:
         segments: Sequence[Any],
         previous_chunks: Sequence[str],
         topic: str,
+        source_language: str = "",
     ) -> str:
-        user_prompt = self._build_source_revision_prompt(segments, previous_chunks, topic)
+        user_prompt = self._build_source_revision_prompt(segments, previous_chunks, topic, source_language)
         if self.model in RESPONSES_ONLY_MODELS:
             return self._request_revisions_with_responses(user_prompt)
         return self._request_revisions_with_chat_completions(user_prompt)
@@ -60,22 +71,33 @@ class OpenAITranslator:
         return self._generate_recap_with_chat_completions(user_prompt)
 
     def _build_prompt(
-        self, sentence: str, target_language: str, previous_chunks: Sequence[str], topic: str
+        self,
+        sentence: str,
+        target_language: str,
+        previous_chunks: Sequence[str],
+        topic: str,
+        source_language: str = "",
     ) -> str:
         previous_context = "\n".join(chunk for chunk in previous_chunks if chunk).strip()
         if not previous_context:
             previous_context = "None"
         topic_line = topic or "General conversation"
         terminology_rules = format_terminology_for_prompt(self.terminology)
+        source_name = language_prompt_name(source_language or self.source_language)
+        target_name = language_prompt_name(target_language)
         return (
-            "Translate the following sentence into {language}. "
+            "Translate the following sentence from {source_language} into {target_language}. "
+            "If the source language is automatic detection, infer it from the sentence. "
             "You must output ONLY the translation. Do not include any notes, explanations, or the original text.\n\n"
+            "Source Language: {source_language}\n"
+            "Target Language: {target_language}\n"
             "Sentence: {sentence}\n"
             "Previous Chunks: {previous}\n"
             "Topic: {topic}\n"
             "Terminology Rules:\n{terminology}"
         ).format(
-            language=target_language,
+            source_language=source_name,
+            target_language=target_name,
             sentence=sentence,
             previous=previous_context,
             topic=topic_line,
@@ -88,10 +110,13 @@ class OpenAITranslator:
         target_language: str,
         previous_chunks: Sequence[str],
         topic: str,
+        source_language: str = "",
     ) -> str:
         previous_context = "\n".join(chunk for chunk in previous_chunks if chunk).strip() or "None"
         topic_line = topic or "General conversation"
         terminology_rules = format_terminology_for_prompt(self.terminology)
+        source_name = language_prompt_name(source_language or self.source_language)
+        target_name = language_prompt_name(target_language)
         rows = []
         for segment in segments:
             rows.append(
@@ -105,15 +130,19 @@ class OpenAITranslator:
         return (
             "Review the recent live interpretation segments below and correct only clear recognition "
             "or translation errors using the available context. Keep accurate segments unchanged. "
-            "Translate into {language}. Return ONLY a JSON array. Each item must have exactly these keys: "
+            "The source language is {source_language}; translate into {target_language}. "
+            "Return ONLY a JSON array. Each item must have exactly these keys: "
             "segment_id, source_text, translated_text, changed. Use changed=false for unchanged segments. "
             "Do not include markdown, comments, explanations, or extra keys.\n\n"
+            "Source Language: {source_language}\n"
+            "Target Language: {target_language}\n"
             "Recent Segments: {segments}\n"
             "Previous Stable Context: {previous}\n"
             "Topic: {topic}\n"
             "Terminology Rules:\n{terminology}"
         ).format(
-            language=target_language,
+            source_language=source_name,
+            target_language=target_name,
             segments=json.dumps(rows, ensure_ascii=False),
             previous=previous_context,
             topic=topic_line,
@@ -125,10 +154,12 @@ class OpenAITranslator:
         segments: Sequence[Any],
         previous_chunks: Sequence[str],
         topic: str,
+        source_language: str = "",
     ) -> str:
         previous_context = "\n".join(chunk for chunk in previous_chunks if chunk).strip() or "None"
         topic_line = topic or "General conversation"
         terminology_rules = format_terminology_for_prompt(self.terminology)
+        source_name = language_prompt_name(source_language or self.source_language)
         rows = []
         for segment in segments:
             rows.append(
@@ -142,14 +173,17 @@ class OpenAITranslator:
         return (
             "Review the recent ASR transcript segments below and correct only clear speech recognition "
             "errors in source_text. Do not translate. Preserve the original language and speaker intent. "
+            "The expected source language is {source_language}. "
             "Keep accurate source_text unchanged. Return ONLY a JSON array. Each item must have exactly "
             "these keys: segment_id, source_text, changed. Use changed=false for unchanged segments. "
             "Do not include markdown, comments, explanations, or extra keys.\n\n"
+            "Source Language: {source_language}\n"
             "Recent Segments: {segments}\n"
             "Previous Translation Context: {previous}\n"
             "Topic: {topic}\n"
             "Expected Terminology:\n{terminology}"
         ).format(
+            source_language=source_name,
             segments=json.dumps(rows, ensure_ascii=False),
             previous=previous_context,
             topic=topic_line,
@@ -187,6 +221,7 @@ class OpenAITranslator:
         scenario = scenario_values(self.scenario_preset)
         return (
             "You are a professional simultaneous interpreter. "
+            "Support multilingual source speech and follow the requested source and target languages. "
             "Focus on faithful, natural-sounding translations and maintain tone. "
             f"Scenario: {scenario.label}. {scenario.translation_style} "
             "Follow terminology rules exactly. Output ONLY the translation."

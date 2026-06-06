@@ -91,6 +91,22 @@ class TranscriptionProviderTests(unittest.TestCase):
         self.assertEqual(kwargs["language"], "en")
         self.assertEqual(kwargs["prompt"], "Docker, Kubernetes")
 
+    def test_cloud_transcriber_omits_language_for_auto_detect(self) -> None:
+        fake_client = FakeClient()
+        transcriber = CloudOpenAITranscriber(
+            api_key="cloud-key",
+            base_url="https://asr.example/v1",
+            model="cloud-whisper",
+            client=fake_client,
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = Path(temp_dir) / "sample.wav"
+            audio_path.write_bytes(b"fake wav data")
+            transcriber.transcribe_file(audio_path, "auto")
+
+        kwargs = fake_client.audio.transcriptions.kwargs
+        self.assertNotIn("language", kwargs)
+
     def test_config_accepts_dashscope_realtime_settings(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             args = parse_args(
@@ -147,6 +163,16 @@ class TranscriptionProviderTests(unittest.TestCase):
             "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime",
         )
         self.assertEqual(transcriber.max_reconnect_attempts, 5)
+
+    def test_dashscope_transcriber_uses_empty_language_for_auto_detect(self) -> None:
+        transcriber = DashScopeRealtimeTranscriber(
+            api_key="dashscope-key",
+            base_url="wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
+            model="qwen3-asr-flash-realtime",
+            language="auto",
+        )
+
+        self.assertEqual(transcriber.language, "")
 
     def test_missing_cloud_provider_can_fallback_to_local_when_enabled(self) -> None:
         fallback = SimpleNamespace()

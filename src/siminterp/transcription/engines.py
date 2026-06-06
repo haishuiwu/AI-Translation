@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Protocol
 
 from ..config import AppConfig
+from ..languages import asr_language_code
 
 
 class Transcriber(Protocol):
@@ -151,9 +152,10 @@ class FasterWhisperTranscriber:
         print("DEBUG: Model loaded successfully.")
 
     def transcribe_file(self, audio_path: Path, language: str) -> str:
+        language_code = asr_language_code(language) or None
         segments, _ = self.model.transcribe(
             str(audio_path), 
-            language=language,
+            language=language_code,
             beam_size=self.beam_size,
             best_of=self.best_of,
             temperature=self.temperature,

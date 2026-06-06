@@ -26,6 +26,7 @@ class CorrectionEngine:
         target_language: str,
         previous_chunks: Sequence[str],
         topic: str,
+        source_language: str = "",
     ) -> list[Segment]:
         recent = store.mutable_recent(self.window)
         if len(recent) < 2:
@@ -37,6 +38,7 @@ class CorrectionEngine:
             target_language=target_language,
             previous_chunks=previous_chunks,
             topic=topic,
+            source_language=source_language,
         )
         revisions = parse_revision_payload(raw_response, allowed_ids={segment.segment_id for segment in recent})
         changed = store.apply_revisions(revisions)

@@ -100,6 +100,7 @@ class ASRRealtimeConfigTests(unittest.TestCase):
 
         self.assertTrue(config.demo_mode)
         self.assertEqual(config.asr_provider, "dashscope_realtime")
+        self.assertEqual(config.openai_model, "qwen-plus")
         self.assertTrue(config.asr_fallback_enabled)
         self.assertEqual(config.dashscope_reconnect_attempts, 3)
         self.assertEqual(config.audio_capture_mode, "vad")
@@ -110,6 +111,8 @@ class ASRRealtimeConfigTests(unittest.TestCase):
         self.assertEqual(config.vad_end_silence_ms, 900)
         self.assertEqual(config.min_segment_seconds, 0.8)
         self.assertEqual(config.max_segment_seconds, 8.0)
+        self.assertIn("Docker Compose", config.topic)
+        self.assertIn("Kubernetes", config.whisper_initial_prompt)
 
     def test_no_asr_fallback_and_reconnect_attempts_are_configurable(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -133,6 +136,53 @@ class ASRRealtimeConfigTests(unittest.TestCase):
 
         self.assertFalse(config.asr_fallback_enabled)
         self.assertEqual(config.dashscope_reconnect_attempts, 5)
+
+    def test_config_normalizes_multilingual_input_and_target_languages(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--input-language",
+                    "auto",
+                    "--target-language",
+                    "中文",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertEqual(config.input_language, "auto")
+        self.assertEqual(config.translation_language, "zh")
+
+    def test_tts_queue_max_is_configurable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--tts",
+                    "--tts-queue-max",
+                    "2",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertTrue(config.enable_tts)
+        self.assertEqual(config.tts_queue_max, 2)
 
 
 if __name__ == "__main__":

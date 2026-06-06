@@ -5,11 +5,20 @@ import unittest
 from types import SimpleNamespace
 
 from src.siminterp.audio.metrics import PipelineMetrics
+from src.siminterp.dictionary import TranslationTerminology
 from src.siminterp.pipeline import InterpretationPipeline, TranscriptItem
 
 
 class DummyTranscriber:
     pass
+
+
+class SourceTextTranscriber:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def transcribe_file(self, path, language: str) -> str:
+        return self.text
 
 
 class QueueLogger:
@@ -18,6 +27,7 @@ class QueueLogger:
         self.panels: list[tuple[str, str, str]] = []
         self.revisions: list[dict[str, str]] = []
         self.translations: list[dict[str, str]] = []
+        self.terminology_hits: list[dict[str, object]] = []
         self.pipeline_metrics: list[PipelineMetrics] = []
 
     def log_queue_status(self, message: str) -> None:
@@ -61,6 +71,25 @@ class QueueLogger:
     def log_pipeline_metrics(self, metrics: PipelineMetrics) -> None:
         self.pipeline_metrics.append(metrics)
 
+    def log_terminology_hits(
+        self,
+        *,
+        segment_id: str,
+        source_text: str,
+        translated_text: str,
+        status: str,
+        hits: list[dict[str, str]],
+    ) -> None:
+        self.terminology_hits.append(
+            {
+                "segment_id": segment_id,
+                "source_text": source_text,
+                "translated_text": translated_text,
+                "status": status,
+                "hits": hits,
+            }
+        )
+
 
 class ASRRevisionTranslator:
     def __init__(self) -> None:
@@ -72,14 +101,38 @@ class ASRRevisionTranslator:
             '[{"segment_id":"%s","source_text":"Docker Compose","changed":true}]'
         ) % first.segment_id
 
-    def translate(self, *, sentence: str, target_language: str, previous_chunks, topic: str) -> str:
+    def translate(
+        self,
+        *,
+        sentence: str,
+        target_language: str,
+        previous_chunks,
+        topic: str,
+        source_language: str = "",
+    ) -> str:
         self.translation_calls.append(sentence)
         return f"译文:{sentence}"
 
 
 class EchoTranslator:
-    def translate(self, *, sentence: str, target_language: str, previous_chunks, topic: str) -> str:
+    def translate(
+        self,
+        *,
+        sentence: str,
+        target_language: str,
+        previous_chunks,
+        topic: str,
+        source_language: str = "",
+    ) -> str:
         return f"译文:{sentence}"
+
+
+class DummyTTSEngine:
+    def __init__(self) -> None:
+        self.spoken: list[str] = []
+
+    def speak(self, text: str, output_device_index) -> None:
+        self.spoken.append(text)
 
 
 class PipelineQueueTests(unittest.TestCase):
@@ -285,6 +338,123 @@ class PipelineQueueTests(unittest.TestCase):
         self.assertEqual(segment.status, "translated")
         self.assertEqual(logger.translations[0]["status"], "partial")
         self.assertEqual(logger.translations[1]["status"], "final")
+
+    def test_terminology_hits_are_counted_once_for_stable_segments_only(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            stop_join_timeout=0.2,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            terminology=TranslationTerminology(preserve_terms=["Docker Compose", "API"]),
+        )
+
+        stable = pipeline.segment_store.add("Docker Compose exposes an API", "Docker Compose 暴露 API")
+        partial = pipeline.segment_store.add_partial("React", "React")
+
+        pipeline._log_translation(partial, status="partial")
+        pipeline._log_translation(stable, status="final")
+        pipeline._log_translation(stable, status="revised")
+
+        self.assertEqual(len(logger.terminology_hits), 1)
+        self.assertEqual(logger.terminology_hits[0]["segment_id"], stable.segment_id)
+        hits = logger.terminology_hits[0]["hits"]
+        self.assertEqual([hit["term"] for hit in hits], ["Docker Compose", "API"])
+
+    def test_dictionary_mapping_does_not_mutate_asr_source_text(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            stop_join_timeout=0.2,
+            input_language="en",
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=SourceTextTranscriber("API gateway"),  # type: ignore[arg-type]
+            dictionary={"API": "应用程序接口"},
+        )
+
+        pipeline._transcribe_audio_file("ignored.wav")  # type: ignore[arg-type]
+        item = pipeline.transcription_queue.get_nowait()
+
+        self.assertEqual(item.text, "API gateway")
+
+    def test_stable_tts_queue_skips_partial_and_drops_oldest_when_full(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=True,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            tts_queue_max=1,
+            stop_join_timeout=0.2,
+            output_device_index=None,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            tts_engine=DummyTTSEngine(),  # type: ignore[arg-type]
+        )
+        partial = pipeline.segment_store.add_partial("hello", "临时译文")
+        first = pipeline.segment_store.add("first", "第一条稳定译文")
+        second = pipeline.segment_store.add("second", "第二条稳定译文")
+
+        pipeline._enqueue_stable_tts(partial, "partial")
+        pipeline._enqueue_stable_tts(first, "final")
+        pipeline._enqueue_stable_tts(second, "revised")
+
+        assert pipeline.tts_queue is not None
+        item = pipeline.tts_queue.get_nowait()
+        self.assertEqual(item.text, "第二条稳定译文")
+        self.assertEqual(item.status, "revised")
+        self.assertIn("语音播报队列积压", logger.queue_messages[-1])
+
+    def test_tts_worker_speaks_only_queued_stable_items(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=True,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            tts_queue_max=3,
+            stop_join_timeout=0.2,
+            output_device_index=None,
+        )
+        logger = QueueLogger()
+        tts_engine = DummyTTSEngine()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            tts_engine=tts_engine,  # type: ignore[arg-type]
+        )
+        stable = pipeline.segment_store.add("hello", "稳定译文")
+        pipeline._enqueue_stable_tts(stable, "final")
+        assert pipeline.tts_queue is not None
+        pipeline.tts_queue.put(None)
+
+        pipeline._tts_worker()
+
+        self.assertEqual(tts_engine.spoken, ["稳定译文"])
+        self.assertTrue(any(metrics.stage == "tts_spoken" for metrics in logger.pipeline_metrics))
 
 
 if __name__ == "__main__":

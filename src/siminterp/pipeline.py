@@ -18,7 +18,7 @@ from .audio.rolling_buffer import RollingAudioBuffer
 from .audio.stream_capture import VADStreamCapture
 from .correction import CorrectionEngine
 from .config import AppConfig
-from .dictionary import preprocess_text
+from .dictionary import TranslationTerminology, detect_terminology_hits
 from .logging_utils import RichLogger
 from .segments import Segment, SegmentStore
 from .stability import ASRProviderError, ProviderHealth, friendly_error_message
@@ -45,6 +45,13 @@ class AudioWorkItem:
     status: str = "final"
 
 
+@dataclass(slots=True)
+class TTSWorkItem:
+    text: str
+    segment_id: str = ""
+    status: str = "final"
+
+
 class InterpretationPipeline:
     def __init__(
         self,
@@ -54,6 +61,7 @@ class InterpretationPipeline:
         dictionary: Optional[Dict[str, str]] = None,
         translator: Optional[OpenAITranslator] = None,
         tts_engine: Optional[TTSEngineProtocol] = None,
+        terminology: Optional[TranslationTerminology] = None,
     ) -> None:
         self.config = config
         self.logger = logger
@@ -61,6 +69,7 @@ class InterpretationPipeline:
         self.dictionary = dictionary or {}
         self.translator = translator
         self.tts_engine = tts_engine
+        self.terminology = terminology or TranslationTerminology()
 
         self.recognizer = sr.Recognizer()
         self.audio_queue: "queue.Queue[Optional[Union[Path, AudioWorkItem]]]" = queue.Queue()
@@ -69,8 +78,10 @@ class InterpretationPipeline:
         self.translation_queue: Optional["queue.Queue[Optional[Union[str, TranscriptItem]]]"] = (
             queue.Queue() if translator is not None and config.enable_translation else None
         )
-        self.tts_queue: Optional["queue.Queue[Optional[str]]"] = (
-            queue.Queue() if tts_engine is not None and config.enable_tts else None
+        self.tts_queue: Optional["queue.Queue[Optional[TTSWorkItem]]"] = (
+            queue.Queue(maxsize=max(1, int(getattr(config, "tts_queue_max", 3))))
+            if tts_engine is not None and config.enable_tts
+            else None
         )
         self.previous_chunks: Deque[str] = deque(maxlen=config.chunk_history)
         self.segment_store = SegmentStore()
@@ -100,6 +111,7 @@ class InterpretationPipeline:
         self._last_partial_at = 0.0
         self._streaming_segment_ids: dict[str, str] = {}
         self._provider_health: dict[str, ProviderHealth] = {}
+        self._seen_terminology_hits: set[tuple[str, str]] = set()
         self._audio_worker_started = False
         self._partial_worker_started = False
         self._asr_fallback_started = False
@@ -117,6 +129,13 @@ class InterpretationPipeline:
             )
         )
         self._emit_provider_health(ProviderHealth(name="translation", status="ready", message="翻译服务待命。"))
+        self._emit_provider_health(
+            ProviderHealth(
+                name="tts",
+                status="ready" if self.tts_queue is not None else "disabled",
+                message="稳定译文语音播报待命。" if self.tts_queue is not None else "语音播报关闭。",
+            )
+        )
         self._start_workers()
 
         if self._use_vad_capture():
@@ -300,7 +319,7 @@ class InterpretationPipeline:
         if self.translation_queue is not None:
             self.translation_queue.put(None)
         if self.tts_queue is not None:
-            self.tts_queue.put(None)
+            self._signal_tts_shutdown()
         
         # Wait for threads to finish with a timeout to avoid hanging
         for thread in self.threads:
@@ -602,9 +621,8 @@ class InterpretationPipeline:
         if self._stopping.is_set() or self._paused.is_set():
             return
         received_at = received_at or time.monotonic()
-        text = self.transcriber.transcribe_file(audio_path, self.config.input_language)
+        text = self.transcriber.transcribe_file(audio_path, getattr(self.config, "input_language", "en"))
         asr_ms = (time.monotonic() - received_at) * 1000.0
-        text = preprocess_text(text, self.dictionary)
         cleaned = text.strip()
         if cleaned and not self._stopping.is_set() and not self._paused.is_set():
             if status == "partial" and not self._accepts_partial(segment_id):
@@ -718,6 +736,7 @@ class InterpretationPipeline:
                     target_language=self.config.translation_language,
                     previous_chunks=self.previous_chunks,
                     topic=self.config.topic,
+                    source_language=getattr(self.config, "input_language", "en"),
                 )
                 self._emit_provider_health(
                     ProviderHealth(name="translation", status="running", message="翻译接口正常。")
@@ -759,11 +778,12 @@ class InterpretationPipeline:
                         total_ms=total_ms,
                     )
                 )
+                revision_count_before = segment.revision_count
                 self._sync_previous_chunks()
                 self._correct_recent_sources()
                 self._correct_recent_segments()
-                if self.tts_queue is not None:
-                    self.tts_queue.put(translated)
+                if segment.revision_count == revision_count_before:
+                    self._enqueue_stable_tts(segment, "final")
             except Exception as error:  # pragma: no cover - runtime safety
                 message = friendly_error_message(error, context="翻译")
                 self._emit_provider_health(
@@ -784,6 +804,7 @@ class InterpretationPipeline:
         metrics.audio_queue = self.audio_queue.qsize()
         metrics.transcription_queue = self.transcription_queue.qsize()
         metrics.translation_queue = self.translation_queue.qsize() if self.translation_queue else 0
+        metrics.tts_queue = self.tts_queue.qsize() if self.tts_queue else 0
         metrics.asr_status = self._provider_health.get("asr", ProviderHealth("asr", "waiting")).message
         metrics.translation_status = self._provider_health.get(
             "translation",
@@ -791,6 +812,7 @@ class InterpretationPipeline:
         ).message
         metrics.mic_status = self._provider_health.get("mic", ProviderHealth("mic", "waiting")).message
         metrics.demo_status = self._provider_health.get("demo", ProviderHealth("demo", "disabled")).message
+        metrics.tts_status = self._provider_health.get("tts", ProviderHealth("tts", "disabled")).message
         log_pipeline_metrics = getattr(self.logger, "log_pipeline_metrics", None)
         if callable(log_pipeline_metrics):
             log_pipeline_metrics(metrics)
@@ -798,6 +820,7 @@ class InterpretationPipeline:
     def _log_translation(self, segment: Segment, status: Optional[str] = None) -> None:
         log_translation = getattr(self.logger, "log_translation", None)
         display_status = status or segment.status
+        logged = False
         if callable(log_translation):
             try:
                 log_translation(
@@ -806,14 +829,17 @@ class InterpretationPipeline:
                     translated_text=segment.translated_text,
                     status=display_status,
                 )
-                return
+                logged = True
             except TypeError:
                 log_translation(segment.translated_text)
-                return
-        self.logger.log_text(f"Translated: {segment.translated_text}")
+                logged = True
+        if not logged:
+            self.logger.log_text(f"Translated: {segment.translated_text}")
+        self._log_terminology_hits(segment, display_status)
 
     def _log_revision(self, segment: Segment) -> None:
         log_revision = getattr(self.logger, "log_revision", None)
+        logged = False
         if callable(log_revision):
             try:
                 latest_revision = segment.latest_revision()
@@ -832,7 +858,7 @@ class InterpretationPipeline:
                     status=segment.status,
                     **revision_kwargs,
                 )
-                return
+                logged = True
             except TypeError:
                 try:
                     log_revision(
@@ -841,10 +867,84 @@ class InterpretationPipeline:
                         translated_text=segment.translated_text,
                         status=segment.status,
                     )
-                    return
+                    logged = True
                 except TypeError:
                     pass
-        self.logger.log_text(f"Revised: {segment.translated_text}")
+        if not logged:
+            self.logger.log_text(f"Revised: {segment.translated_text}")
+        self._log_terminology_hits(segment, "revised")
+        self._enqueue_stable_tts(segment, "revised")
+
+    def _enqueue_stable_tts(self, segment: Segment, status: str) -> None:
+        if self.tts_queue is None or status == "partial":
+            return
+        text = segment.translated_text.strip()
+        if not text:
+            return
+        item = TTSWorkItem(text=text, segment_id=segment.segment_id, status=status)
+        try:
+            self.tts_queue.put_nowait(item)
+        except queue.Full:
+            self._drop_oldest_tts_task()
+            try:
+                self.tts_queue.put_nowait(item)
+            except queue.Full:
+                self._emit_provider_health(
+                    ProviderHealth(name="tts", status="backlog", message="语音播报队列已满，已跳过过旧译文。")
+                )
+                return
+        self._emit_provider_health(ProviderHealth(name="tts", status="queued", message="稳定译文已加入语音播报队列。"))
+        self._log_pipeline_metrics(PipelineMetrics(stage="tts_queued"))
+
+    def _drop_oldest_tts_task(self) -> None:
+        if self.tts_queue is None:
+            return
+        try:
+            dropped = self.tts_queue.get_nowait()
+            self.tts_queue.task_done()
+        except queue.Empty:
+            return
+        if dropped is not None:
+            self._log_queue_status("语音播报队列积压，已丢弃一条过旧译文。")
+
+    def _signal_tts_shutdown(self) -> None:
+        if self.tts_queue is None:
+            return
+        while True:
+            try:
+                self.tts_queue.put_nowait(None)
+                return
+            except queue.Full:
+                self._drop_oldest_tts_task()
+
+    def _log_terminology_hits(self, segment: Segment, status: str) -> None:
+        if status == "partial" or self.terminology.is_empty():
+            return
+        hits = []
+        for hit in detect_terminology_hits(segment.source_text, segment.translated_text, self.terminology):
+            key = (segment.segment_id, hit.term.casefold())
+            if key in self._seen_terminology_hits:
+                continue
+            self._seen_terminology_hits.add(key)
+            hits.append(
+                {
+                    "term": hit.term,
+                    "translation": hit.translation,
+                    "matched_text": hit.matched_text,
+                    "location": hit.location,
+                }
+            )
+        if not hits:
+            return
+        log_terminology_hits = getattr(self.logger, "log_terminology_hits", None)
+        if callable(log_terminology_hits):
+            log_terminology_hits(
+                segment_id=segment.segment_id,
+                source_text=segment.source_text,
+                translated_text=segment.translated_text,
+                status=status,
+                hits=hits,
+            )
 
     def _correct_recent_segments(self) -> None:
         if self.correction_engine is None:
@@ -856,6 +956,7 @@ class InterpretationPipeline:
                 target_language=self.config.translation_language,
                 previous_chunks=self.previous_chunks,
                 topic=self.config.topic,
+                source_language=getattr(self.config, "input_language", "en"),
             )
         except Exception as error:  # pragma: no cover - external model resilience
             self.logger.log_panel(f"修正跳过：{friendly_error_message(error)}", "CORRECTION", "yellow")
@@ -873,6 +974,7 @@ class InterpretationPipeline:
                 self.segment_store,
                 previous_chunks=self.previous_chunks,
                 topic=self.config.topic,
+                source_language=getattr(self.config, "input_language", "en"),
             )
         except Exception as error:  # pragma: no cover - external model resilience
             self.logger.log_panel(f"识别纠错跳过：{friendly_error_message(error)}", "ASR", "yellow")
@@ -887,6 +989,7 @@ class InterpretationPipeline:
                     target_language=self.config.translation_language,
                     previous_chunks=self.previous_chunks,
                     topic=self.config.topic,
+                    source_language=getattr(self.config, "input_language", "en"),
                 ).strip()
                 segment.translated_text = translated_text
                 self.segment_store.update_latest_revision_translation(
@@ -914,16 +1017,23 @@ class InterpretationPipeline:
         assert self.tts_queue is not None
         assert self.tts_engine is not None
         while True:
-            text = self.tts_queue.get()
-            if text is None:
+            item = self.tts_queue.get()
+            if item is None:
                 self.tts_queue.task_done()
                 break
             if self._stopping.is_set() or self._paused.is_set():
                 self.tts_queue.task_done()
                 continue
             try:
-                self.tts_engine.speak(text, self.config.output_device_index)
+                self._emit_provider_health(ProviderHealth(name="tts", status="running", message="正在播报稳定译文。"))
+                self.tts_engine.speak(item.text, self.config.output_device_index)
+                self._emit_provider_health(ProviderHealth(name="tts", status="ready", message="语音播报完成，等待下一条稳定译文。"))
+                self._log_pipeline_metrics(PipelineMetrics(stage="tts_spoken"))
             except Exception as error:  # pragma: no cover - runtime safety
-                self.logger.log_exception(error)
+                message = friendly_error_message(error, context="语音播报")
+                self._emit_provider_health(
+                    ProviderHealth(name="tts", status="error", message=message, last_error=str(error))
+                )
+                self.logger.log_panel(message, "TTS", "yellow")
             finally:
                 self.tts_queue.task_done()

@@ -101,6 +101,22 @@ class ASRStageOneTests(unittest.TestCase):
         self.assertEqual(fake_model.kwargs["initial_prompt"], "Docker, Kubernetes, React.")
         self.assertTrue(fake_model.kwargs["vad_filter"])
 
+    def test_faster_whisper_transcriber_uses_none_for_auto_language(self) -> None:
+        fake_model = FakeWhisperModel()
+        transcriber = FasterWhisperTranscriber.__new__(FasterWhisperTranscriber)
+        transcriber.model = fake_model
+        transcriber.beam_size = 5
+        transcriber.best_of = 5
+        transcriber.temperature = 0.0
+        transcriber.condition_on_previous_text = True
+        transcriber.initial_prompt = ""
+        transcriber.internal_vad = False
+
+        transcriber.transcribe_file(Path("sample.wav"), "auto")
+
+        self.assertIsNone(fake_model.kwargs["language"])
+        self.assertFalse(fake_model.kwargs["vad_filter"])
+
 
 if __name__ == "__main__":
     unittest.main()

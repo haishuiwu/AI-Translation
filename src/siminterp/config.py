@@ -8,6 +8,8 @@ from typing import Optional
 from dotenv import load_dotenv
 
 from .asr_presets import normalize_asr_preset, preset_values
+from .demo import REALTIME_DEMO_SETTINGS
+from .languages import normalize_language_code
 from .openai_models import DEFAULT_TTS_MODEL, DEFAULT_TRANSLATION_MODEL
 from .scenario_presets import normalize_scenario_preset, scenario_values
 
@@ -41,6 +43,7 @@ class AppConfig:
     tts_voice: str
     tts_provider: str
     tts_model: str
+    tts_queue_max: int
     asr_provider: str
     cloud_asr_api_key: Optional[str]
     cloud_asr_base_url: Optional[str]
@@ -189,11 +192,14 @@ def build_config(args) -> AppConfig:
         or os.getenv("OPENAI_TRANSLATION_MODEL")
         or DEFAULT_TRANSLATION_MODEL
     )
+    if demo_mode and not getattr(args, "model", None) and not os.getenv("OPENAI_TRANSLATION_MODEL"):
+        openai_model = REALTIME_DEMO_SETTINGS.openai_model
     tts_model = (
         getattr(args, "tts_model", None)
         or os.getenv("OPENAI_TTS_MODEL")
         or DEFAULT_TTS_MODEL
     )
+    tts_queue_max = max(1, int(getattr(args, "tts_queue_max", None) or os.getenv("TTS_QUEUE_MAX") or 3))
     asr_provider = (
         getattr(args, "asr_provider", None)
         or os.getenv("ASR_PROVIDER")
@@ -242,8 +248,8 @@ def build_config(args) -> AppConfig:
         base_url=base_url,
         input_device_index=getattr(args, "input_device", None),
         output_device_index=getattr(args, "output_device", None),
-        input_language=getattr(args, "input_language", "en"),
-        translation_language=getattr(args, "target_language", "zh"),
+        input_language=normalize_language_code(getattr(args, "input_language", "en"), default="en"),
+        translation_language=normalize_language_code(getattr(args, "target_language", "zh"), default="zh"),
         enable_translation=bool(getattr(args, "translate", False) or getattr(args, "gui", False)),
         enable_subtitle=bool(getattr(args, "enable_subtitle", True)),
         enable_tts=bool(getattr(args, "tts", False)),
@@ -256,12 +262,13 @@ def build_config(args) -> AppConfig:
         min_segment_seconds=min_segment_seconds,
         max_segment_seconds=max_segment_seconds,
         dictionary_path=dictionary_path,
-        topic=getattr(args, "topic", ""),
+        topic=getattr(args, "topic", "") or (REALTIME_DEMO_SETTINGS.topic if demo_mode else ""),
         scenario_preset=scenario_preset,
         openai_model=openai_model,
         tts_voice=getattr(args, "voice", "alloy"),
         tts_provider=getattr(args, "tts_provider", "openai"),
         tts_model=tts_model,
+        tts_queue_max=tts_queue_max,
         asr_provider=asr_provider,
         cloud_asr_api_key=cloud_asr_api_key,
         cloud_asr_base_url=cloud_asr_base_url,
@@ -283,7 +290,8 @@ def build_config(args) -> AppConfig:
             getattr(args, "whisper_condition_on_previous_text", True)
         ),
         whisper_internal_vad=whisper_internal_vad,
-        whisper_initial_prompt=getattr(args, "whisper_initial_prompt", ""),
+        whisper_initial_prompt=getattr(args, "whisper_initial_prompt", "")
+        or (REALTIME_DEMO_SETTINGS.whisper_initial_prompt if demo_mode else ""),
         whisper_prompt_max_chars=whisper_prompt_max_chars,
         asr_quality_preset=asr_quality_preset,
         streaming_asr_enabled=streaming_asr_enabled,

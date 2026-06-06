@@ -24,12 +24,28 @@ class TranslationPromptTests(unittest.TestCase):
             "zh",
             ["上一句"],
             "frontend technical talk",
+            "en",
         )
 
+        self.assertIn("Source Language: English", prompt)
+        self.assertIn("Target Language: Chinese", prompt)
         self.assertIn("Terminology Rules", prompt)
         self.assertIn("API => 应用程序接口", prompt)
         self.assertIn("Preserve: React", prompt)
         self.assertIn("frontend technical talk", prompt)
+
+    def test_translation_prompt_supports_auto_detected_source_language(self) -> None:
+        translator = OpenAITranslator(
+            client=object(),  # type: ignore[arg-type]
+            model="qwen-plus",
+            source_language="auto",
+        )
+
+        prompt = translator._build_prompt("Bonjour tout le monde.", "zh", [], "conference")
+
+        self.assertIn("Source Language: the detected source language", prompt)
+        self.assertIn("Target Language: Chinese", prompt)
+        self.assertIn("infer it from the sentence", prompt)
 
     def test_system_prompt_reflects_scenario_style(self) -> None:
         translator = OpenAITranslator(
@@ -60,8 +76,9 @@ class TranslationPromptTests(unittest.TestCase):
             },
         )()
 
-        prompt = translator._build_source_revision_prompt([segment], [], "technical talk")
+        prompt = translator._build_source_revision_prompt([segment], [], "technical talk", "en")
 
+        self.assertIn("Source Language: English", prompt)
         self.assertIn("Expected Terminology", prompt)
         self.assertIn("Preserve: Docker Compose", prompt)
 

@@ -14,6 +14,7 @@ from typing import Any, Callable, Optional, Protocol
 from openai import OpenAI
 
 from ..config import AppConfig
+from ..languages import asr_language_code
 from ..stability import ASRProviderError, ProviderHealth, friendly_error_message
 from .engines import FasterWhisperTranscriber, Transcriber, WhisperCppTranscriber
 
@@ -69,8 +70,9 @@ class CloudOpenAITranscriber:
     def transcribe_file(self, audio_path: Path, language: str) -> str:
         with audio_path.open("rb") as handle:
             kwargs: dict[str, Any] = {"model": self.model, "file": handle}
-            if language:
-                kwargs["language"] = language
+            language_code = asr_language_code(language)
+            if language_code:
+                kwargs["language"] = language_code
             if self.initial_prompt:
                 kwargs["prompt"] = self.initial_prompt
             response = self.client.audio.transcriptions.create(**kwargs)
@@ -123,7 +125,7 @@ class DashScopeRealtimeTranscriber:
         self.api_key = api_key
         self.base_url = (base_url or "wss://dashscope.aliyuncs.com/api-ws/v1/realtime").strip()
         self.model = (model or "qwen3-asr-flash-realtime").strip()
-        self.language = (language or "").strip()
+        self.language = asr_language_code(language)
         self.sample_rate = int(sample_rate)
         self.silence_duration_ms = max(100, int(silence_duration_ms))
         self.max_reconnect_attempts = max(0, int(max_reconnect_attempts))

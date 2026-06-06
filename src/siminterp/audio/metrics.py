@@ -39,6 +39,7 @@ class PipelineMetrics:
     audio_queue: int = 0
     transcription_queue: int = 0
     translation_queue: int = 0
+    tts_queue: int = 0
     asr_ms: Optional[float] = None
     translation_ms: Optional[float] = None
     total_ms: Optional[float] = None
@@ -47,6 +48,7 @@ class PipelineMetrics:
     translation_status: str = ""
     mic_status: str = ""
     demo_status: str = ""
+    tts_status: str = ""
 
 
 def pcm16_rms(frame: bytes) -> float:

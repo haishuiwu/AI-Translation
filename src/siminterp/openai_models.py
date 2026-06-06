@@ -6,6 +6,9 @@ from typing import Tuple
 
 # Translation/chat models that are known to work well with the interpreter pipeline.
 TRANSLATION_MODELS: Tuple[str, ...] = (
+    "qwen-plus",
+    "qwen-turbo",
+    "qwen-max",
     "gpt-5",
     "gpt-5-mini",
     "gpt-5-nano",

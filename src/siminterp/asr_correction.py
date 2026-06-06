@@ -22,6 +22,7 @@ class ASRCorrectionEngine:
         *,
         previous_chunks: Sequence[str],
         topic: str,
+        source_language: str = "",
     ) -> list[Segment]:
         recent = store.mutable_recent(self.window)
         if len(recent) < 2:
@@ -31,6 +32,7 @@ class ASRCorrectionEngine:
             segments=recent,
             previous_chunks=previous_chunks,
             topic=topic,
+            source_language=source_language,
         )
         revisions = parse_source_revision_payload(
             raw_response,

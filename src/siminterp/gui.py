@@ -2,6 +2,7 @@ import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox, filedialog
 import threading
 import os
+import re
 import time
 from pathlib import Path
 from typing import Optional
@@ -13,12 +14,28 @@ from .config import AppConfig
 from .audio.devices import AudioDevice, classify_input_source, enumerate_devices, source_type_label
 from .audio.metrics import AudioMetrics, PipelineMetrics, build_audio_metrics, pcm16_rms, rms_to_dbfs
 from .asr_presets import ASR_QUALITY_PRESETS, preset_values
+from .demo import apply_realtime_demo_settings
 from .pipeline import InterpretationPipeline
 from .logging_utils import RichLogger
 from .transcription.engines import create_transcriber
-from .dictionary import build_asr_initial_prompt, load_terminology, terminology_source_terms
+from .dictionary import (
+    append_terminology_entry,
+    build_asr_initial_prompt,
+    load_terminology,
+    terminology_source_terms,
+)
 from .exporters import export_session
+from .languages import (
+    INPUT_LANGUAGE_CODES,
+    TARGET_LANGUAGE_CODES,
+    language_label,
+    language_selection_label,
+    language_selection_labels,
+    normalize_language_code,
+)
+from .metrics import CompetitionMetricsState
 from .openai_models import TRANSLATION_MODELS
+from .revision_diff import build_inline_diff, changed_text
 from .scenario_presets import (
     SCENARIO_PRESET_LABELS,
     normalize_scenario_preset,
@@ -29,7 +46,7 @@ from .segments import SessionSnapshot
 from .stability import ProviderHealth, friendly_error_message
 from .subtitles import SubtitleBuffer
 from .subtitle_window import SubtitleWindow
-from .__main__ import build_translator
+from .__main__ import build_translator, build_tts_engine
 
 WHISPER_MODEL_OPTIONS = ("tiny", "base.en", "small", "medium")
 ASR_PROVIDER_OPTIONS = ("local_faster_whisper", "cloud_openai", "dashscope_realtime")
@@ -42,6 +59,7 @@ class GuiLogger(RichLogger):
         log_widget,
         subtitle_callback,
         revision_callback,
+        terminology_callback,
         status_callback,
         audio_metrics_callback,
         pipeline_metrics_callback,
@@ -50,6 +68,7 @@ class GuiLogger(RichLogger):
         self.log_widget = log_widget
         self.subtitle_callback = subtitle_callback
         self.revision_callback = revision_callback
+        self.terminology_callback = terminology_callback
         self.status_callback = status_callback
         self.audio_metrics_callback = audio_metrics_callback
         self.pipeline_metrics_callback = pipeline_metrics_callback
@@ -112,6 +131,28 @@ class GuiLogger(RichLogger):
         self.status_callback("最近字幕已自动修正")
         self._append_text(self.log_widget, f"修正: {translated_text}\n")
 
+    def log_terminology_hits(
+        self,
+        *,
+        segment_id: str,
+        source_text: str,
+        translated_text: str,
+        status: str,
+        hits: list[dict[str, str]],
+    ) -> None:
+        self.terminology_callback(
+            {
+                "segment_id": segment_id,
+                "source_text": source_text,
+                "translated_text": translated_text,
+                "status": status,
+                "hits": hits,
+            }
+        )
+        terms = "、".join(hit.get("term", "") for hit in hits if hit.get("term"))
+        if terms:
+            self._append_text(self.log_widget, f"术语命中: {terms}\n")
+
     def log_queue_status(self, message: str) -> None:
         super().log_panel(message, "QUEUE", "yellow")
         self.status_callback("翻译队列积压，已丢弃过旧片段")
@@ -131,6 +172,7 @@ class GuiLogger(RichLogger):
                 translation_status=health.message if health.name == "translation" else "",
                 mic_status=health.message if health.name == "mic" else "",
                 demo_status=health.message if health.name == "demo" else "",
+                tts_status=health.message if health.name == "tts" else "",
             )
         )
 
@@ -180,6 +222,11 @@ class SimInterpGUI:
         self.latency_state_var = tk.StringVar(value="耗时：等待数据")
         self.queue_state_var = tk.StringVar(value="队列：0 / 0 / 0")
         self.asr_mode_var = tk.StringVar(value="ASR：等待启动")
+        self.language_state_var = tk.StringVar(value=self._language_status_text())
+        self.subtitle_language_var = tk.StringVar(value=self._subtitle_language_text())
+        self.tts_state_var = tk.StringVar(value="语音：关闭")
+        self.competition_latency_var = tk.StringVar(value="比赛延迟：首临时 -- / Final -- / 平均 --")
+        self.competition_count_var = tk.StringVar(value="比赛统计：修正 0 / 术语 0 / 导出 0 / 片段 0")
         self.asr_health_var = tk.StringVar(value="ASR：等待启动")
         self.translation_health_var = tk.StringVar(value="翻译：等待启动")
         self.mic_health_var = tk.StringVar(value="麦克风：等待启动")
@@ -187,8 +234,13 @@ class SimInterpGUI:
         self.demo_health_var = tk.StringVar(
             value="演示：已启用" if getattr(self.config, "demo_mode", False) else "演示：未启用"
         )
+        self.revision_summary_var = tk.StringVar(value="修正 0（原0/译0） · 术语 0")
         self.recap_status_var = tk.StringVar(value="复盘：等待会话")
         self.revision_records: list[dict[str, str]] = []
+        self.terminology_hit_records: list[dict[str, object]] = []
+        self.terminology_hit_total = 0
+        self.terminology_hit_terms: list[str] = []
+        self.competition_metrics = CompetitionMetricsState()
         self.subtitle_buffer = SubtitleBuffer(max_lines=self.config.subtitle_max_lines)
         self.session_snapshot: SessionSnapshot | None = None
         self._is_generating_recap = False
@@ -223,6 +275,7 @@ class SimInterpGUI:
             self.translation_health_var,
             self.header_latency_var,
             self.demo_health_var,
+            self.revision_summary_var,
         ):
             tk.Label(
                 health_strip,
@@ -327,7 +380,7 @@ class SimInterpGUI:
             relief="flat",
             padx=10,
             pady=4,
-        ).grid(row=0, column=2, sticky="e", padx=(0, 4))
+        ).grid(row=0, column=3, sticky="e", padx=(0, 4))
         tk.Button(
             subtitle_header,
             text="复制",
@@ -338,7 +391,27 @@ class SimInterpGUI:
             relief="flat",
             padx=10,
             pady=4,
-        ).grid(row=0, column=3, sticky="e")
+        ).grid(row=0, column=4, sticky="e")
+        tk.Button(
+            subtitle_header,
+            text="加入术语",
+            command=self.add_current_subtitle_term,
+            bg="#ffffff",
+            fg="#0f766e",
+            activebackground="#f0fdfa",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=5, sticky="e", padx=(4, 0))
+        tk.Label(
+            subtitle_header,
+            textvariable=self.subtitle_language_var,
+            bg="#eef2ff",
+            fg="#334155",
+            font=("", 8, "bold"),
+            padx=8,
+            pady=4,
+        ).grid(row=0, column=2, sticky="e", padx=(8, 8))
 
         self.subtitle_area = scrolledtext.ScrolledText(
             subtitle_card,
@@ -430,6 +503,17 @@ class SimInterpGUI:
             padx=10,
             pady=4,
         ).grid(row=0, column=3, sticky="e")
+        tk.Button(
+            revision_header,
+            text="加入术语",
+            command=self.add_current_revision_term,
+            bg="#ffffff",
+            fg="#0f766e",
+            activebackground="#f0fdfa",
+            relief="flat",
+            padx=10,
+            pady=4,
+        ).grid(row=0, column=4, sticky="e", padx=(4, 0))
         self.revision_area = scrolledtext.ScrolledText(
             revision_card,
             wrap="word",
@@ -447,9 +531,12 @@ class SimInterpGUI:
         self.revision_area.tag_configure("revision_title", foreground="#9a3412", font=("", 10, "bold"))
         self.revision_area.tag_configure("revision_before", foreground="#7c2d12")
         self.revision_area.tag_configure("revision_after", foreground="#14532d")
+        self.revision_area.tag_configure("revision_diff_before", foreground="#991b1b", background="#fed7aa")
+        self.revision_area.tag_configure("revision_diff_after", foreground="#14532d", background="#bbf7d0")
+        self.revision_area.tag_configure("terminology_hit", foreground="#0f766e", font=("", 10, "bold"))
         self.revision_area.insert(tk.END, "自动修正记录将显示在这里...", "placeholder")
 
-        bottom = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0", height=118)
+        bottom = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0", height=148)
         bottom.grid(row=1, column=0, sticky="ew")
         bottom.grid_columnconfigure(2, weight=1)
         bottom.grid_propagate(False)
@@ -504,6 +591,10 @@ class SimInterpGUI:
                 self.latency_state_var,
                 self.queue_state_var,
                 self.asr_mode_var,
+                self.language_state_var,
+                self.tts_state_var,
+                self.competition_latency_var,
+                self.competition_count_var,
             )
         ):
             tk.Label(
@@ -561,6 +652,21 @@ class SimInterpGUI:
             pady=8,
         )
         self.clear_subtitles_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.demo_start_btn = tk.Button(
+            actions,
+            text="演示收音",
+            command=self.start_demo_listening,
+            bg="#0f766e",
+            fg="#ffffff",
+            activebackground="#115e59",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=16,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.demo_start_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         self.start_btn = tk.Button(
             actions,
@@ -848,16 +954,24 @@ class SimInterpGUI:
         self.scenario_preset_combo.bind("<<ComboboxSelected>>", self._on_scenario_preset_selected)
         add_field(language_card, language_row, "场景预设", self.scenario_preset_combo)
 
-        self.input_lang_var = tk.StringVar(value=self.config.input_language)
-        self.input_lang_combo = combo(language_card, self.input_lang_var, ["en", "zh", "fr", "es", "de", "ja", "ko"])
+        self.input_lang_var = tk.StringVar(value=language_selection_label(self.config.input_language))
+        self.input_lang_combo = combo(
+            language_card,
+            self.input_lang_var,
+            language_selection_labels(INPUT_LANGUAGE_CODES),
+            True,
+        )
+        self.input_lang_combo.bind("<<ComboboxSelected>>", lambda _event: self._refresh_language_display())
         add_field(language_card, language_row, "输入语言", self.input_lang_combo)
 
-        self.target_lang_var = tk.StringVar(value=self.config.translation_language)
+        self.target_lang_var = tk.StringVar(value=language_selection_label(self.config.translation_language))
         self.target_lang_combo = combo(
             language_card,
             self.target_lang_var,
-            ["en", "zh", "fr", "es", "de", "ja", "ko"],
+            language_selection_labels(TARGET_LANGUAGE_CODES),
+            True,
         )
+        self.target_lang_combo.bind("<<ComboboxSelected>>", lambda _event: self._refresh_language_display())
         add_field(language_card, language_row, "目标语言", self.target_lang_combo)
 
         self.asr_provider_var = tk.StringVar(value=self.config.asr_provider)
@@ -1026,6 +1140,14 @@ class SimInterpGUI:
         self.subtitle_top_check = check(subtitle_card, "字幕窗置顶", self.subtitle_top_var)
         self.subtitle_top_check.config(command=self._apply_subtitle_options)
         add_check(subtitle_card, subtitle_row, self.subtitle_top_check)
+
+        self.stable_tts_var = tk.BooleanVar(value=self.config.enable_tts)
+        self.stable_tts_check = check(subtitle_card, "稳定译文播报", self.stable_tts_var)
+        add_check(subtitle_card, subtitle_row, self.stable_tts_check)
+
+        self.tts_queue_max_var = tk.StringVar(value=str(getattr(self.config, "tts_queue_max", 3)))
+        self.tts_queue_max_entry = entry(subtitle_card, self.tts_queue_max_var)
+        add_field(subtitle_card, subtitle_row, "播报队列", self.tts_queue_max_entry)
 
         terminology_card, terminology_row = create_card("术语表", "#2563eb")
         terminology_card.grid(row=3, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 16))
@@ -2332,6 +2454,30 @@ class SimInterpGUI:
             self.status_var.set(message)
         self.root.after(0, _update)
 
+    def _current_input_language_code(self) -> str:
+        value = getattr(self, "input_lang_var", None)
+        raw = value.get() if value is not None else self.config.input_language
+        return normalize_language_code(raw, default="en")
+
+    def _current_target_language_code(self) -> str:
+        value = getattr(self, "target_lang_var", None)
+        raw = value.get() if value is not None else self.config.translation_language
+        return normalize_language_code(raw, default="zh")
+
+    def _language_status_text(self) -> str:
+        source = language_label(getattr(self.config, "input_language", "en"))
+        target = language_label(getattr(self.config, "translation_language", "zh"))
+        return f"语言：{source} -> {target}"
+
+    def _subtitle_language_text(self) -> str:
+        return f"输入：{language_label(getattr(self.config, 'input_language', 'en'))}"
+
+    def _refresh_language_display(self) -> None:
+        self.config.input_language = self._current_input_language_code()
+        self.config.translation_language = self._current_target_language_code()
+        self.language_state_var.set(self._language_status_text())
+        self.subtitle_language_var.set(self._subtitle_language_text())
+
     def _selected_input_device(self) -> AudioDevice | None:
         selected_index = self.config.input_device_index
         combo = getattr(self, "input_combo", None)
@@ -2395,6 +2541,7 @@ class SimInterpGUI:
 
     def _on_pipeline_metrics(self, metrics: PipelineMetrics) -> None:
         def _update():
+            snapshot = self.competition_metrics.observe_pipeline(metrics)
             parts = []
             if metrics.asr_ms is not None:
                 parts.append(f"ASR {metrics.asr_ms:.0f}ms")
@@ -2421,9 +2568,13 @@ class SimInterpGUI:
                 self.mic_health_var.set(f"麦克风：{metrics.mic_status}")
             if metrics.demo_status:
                 self.demo_health_var.set(f"演示：{metrics.demo_status}")
+            if metrics.tts_status:
+                self.tts_state_var.set(f"语音：{metrics.tts_status} / 队列 {metrics.tts_queue}")
+            self._render_competition_metrics(snapshot)
         self.root.after(0, _update)
 
     def _reset_metrics_display(self) -> None:
+        self.competition_metrics.reset()
         self.audio_level_var.set("音量：等待输入")
         self.audio_quality_var.set("质量：等待输入")
         self.audio_noise_var.set("噪声：等待采样")
@@ -2435,6 +2586,8 @@ class SimInterpGUI:
         self.latency_state_var.set("耗时：等待数据")
         self.queue_state_var.set("队列：0 / 0 / 0")
         self.asr_mode_var.set("ASR：等待启动")
+        self.language_state_var.set(self._language_status_text())
+        self.subtitle_language_var.set(self._subtitle_language_text())
         self.asr_health_var.set("ASR：等待启动")
         self.translation_health_var.set("翻译：等待启动")
         self.mic_health_var.set("麦克风：等待启动")
@@ -2442,6 +2595,32 @@ class SimInterpGUI:
         self.demo_health_var.set(
             "演示：已启用" if getattr(self.config, "demo_mode", False) else "演示：未启用"
         )
+        self.tts_state_var.set("语音：已开启，等待稳定译文" if self.config.enable_tts else "语音：关闭")
+        self._render_competition_metrics(self.competition_metrics.snapshot())
+
+    def _render_competition_metrics(self, snapshot) -> None:
+        first_partial = self._format_ms(snapshot.first_partial_ms)
+        final_latency = self._format_ms(snapshot.latest_final_ms)
+        average_latency = self._format_ms(snapshot.average_total_ms)
+        translation_ms = self._format_ms(snapshot.latest_translation_ms)
+        self.competition_latency_var.set(
+            f"比赛延迟：首临时 {first_partial} / Final {final_latency} / 翻译 {translation_ms} / 平均 {average_latency}"
+        )
+        self.competition_count_var.set(
+            "比赛统计：修正 {corrections} / 术语 {terms} / 导出 {exports} / 片段 {segments}".format(
+                corrections=snapshot.correction_count,
+                terms=snapshot.terminology_hit_count,
+                exports=snapshot.exported_segment_count,
+                segments=snapshot.stable_segment_count,
+            )
+        )
+
+    def _format_ms(self, value: float | None) -> str:
+        if value is None:
+            return "--"
+        if value >= 1000:
+            return f"{value / 1000:.1f}s"
+        return f"{value:.0f}ms"
 
     def start_microphone_test(self) -> None:
         if self.pipeline is not None:
@@ -2586,6 +2765,47 @@ class SimInterpGUI:
         self.partial_window_seconds_var.set(str(preset.partial_window_seconds))
         self.partial_update_interval_ms_var.set(str(preset.partial_update_interval_ms))
 
+    def _apply_realtime_demo_controls(self) -> None:
+        settings = apply_realtime_demo_settings(self.config)
+        self.scenario_preset_var.set(scenario_label(settings.scenario_preset))
+        self.asr_provider_var.set(settings.asr_provider)
+        self.input_lang_var.set(language_selection_label(settings.input_language))
+        self.target_lang_var.set(language_selection_label(settings.translation_language))
+        self.translation_model_var.set(settings.openai_model)
+        self.topic_var.set(settings.topic)
+        self.whisper_initial_prompt_var.set(settings.whisper_initial_prompt)
+        self.asr_quality_preset_var.set(settings.asr_quality_preset)
+        self.capture_mode_var.set(settings.audio_capture_mode)
+        self.vad_pre_roll_ms_var.set(str(settings.vad_pre_roll_ms))
+        self.vad_end_silence_ms_var.set(str(settings.vad_end_silence_ms))
+        self.min_segment_seconds_var.set(str(settings.min_segment_seconds))
+        self.max_segment_seconds_var.set(str(settings.max_segment_seconds))
+        self.streaming_asr_var.set(settings.streaming_asr_enabled)
+        self.whisper_internal_vad_var.set(settings.whisper_internal_vad)
+        self.asr_correction_var.set(settings.asr_correction_enabled)
+        self.cloud_asr_model_var.set(self.config.dashscope_asr_model or "qwen3-asr-flash-realtime")
+        self.cloud_asr_base_url_var.set(
+            self.config.dashscope_asr_base_url or "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+        )
+        self._on_asr_preset_selected()
+        self.partial_window_seconds_var.set(str(self.config.partial_window_seconds))
+        self.partial_update_interval_ms_var.set(str(self.config.partial_update_interval_ms))
+        self.asr_mode_var.set("ASR：演示配置 / 技术分享模式")
+        self.demo_health_var.set("演示：真实麦克风演示")
+        self._refresh_language_display()
+
+    def start_demo_listening(self) -> None:
+        if self.pipeline is not None:
+            self._set_status("监听运行中，停止后可重新开始演示")
+            return
+        if self._selected_input_device() is None:
+            messagebox.showerror("错误", "演示收音需要可用的麦克风或输入设备。")
+            self._set_status("演示收音需要麦克风或输入设备")
+            return
+        self._apply_realtime_demo_controls()
+        self._set_status("演示配置已加载，正在使用麦克风实时收音...")
+        self.start_listening()
+
     def _get_terminology_path(self) -> Path | None:
         value = self.terminology_path_var.get().strip()
         if not value:
@@ -2633,15 +2853,13 @@ class SimInterpGUI:
             messagebox.showerror("错误", "源术语不能为空。")
             return
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            line = f"{term}={translation}" if translation else term
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
+            changed = append_terminology_entry(path, term, translation)
             self.config.dictionary_path = path
+            self._refresh_live_terminology(path)
             self.new_term_var.set("")
             self.new_translation_var.set("")
             self.preview_terminology()
-            self._set_status("术语已加入")
+            self._set_status("术语已加入" if changed else "术语已存在")
         except Exception as error:
             messagebox.showerror("错误", f"加入术语失败：{error}")
 
@@ -2792,6 +3010,18 @@ class SimInterpGUI:
         self._render_subtitles()
         return True
 
+    def _apply_tts_options(self) -> bool:
+        try:
+            queue_max = max(1, int(self.tts_queue_max_var.get()))
+        except ValueError:
+            self.log_area.insert(tk.END, "错误：播报队列上限格式无效。\n")
+            self.log_area.see(tk.END)
+            return False
+        self.config.enable_tts = bool(self.stable_tts_var.get())
+        self.config.tts_queue_max = queue_max
+        self.tts_state_var.set("语音：已开启，等待稳定译文" if self.config.enable_tts else "语音：关闭")
+        return True
+
     def open_subtitle_window(self):
         if not self._apply_subtitle_options():
             return
@@ -2820,7 +3050,7 @@ class SimInterpGUI:
         self.root.clipboard_append(content)
 
     def clear_revisions(self):
-        self.revision_records.clear()
+        self._reset_showcase_stats()
         self._render_revisions()
 
     def copy_revisions(self):
@@ -2829,6 +3059,85 @@ class SimInterpGUI:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(content)
+
+    def add_current_subtitle_term(self) -> None:
+        term = self._selected_text(self.subtitle_area)
+        if not term:
+            entries = self.subtitle_buffer.entries()
+            if entries:
+                latest = entries[-1]
+                term = self._term_candidate_from_text(latest.source_text) or self._term_candidate_from_text(
+                    latest.translated_text
+                )
+        self._append_live_terminology(term, source_label="当前字幕")
+
+    def add_current_revision_term(self) -> None:
+        term = self._selected_text(self.revision_area)
+        if not term and self.revision_records:
+            latest = self.revision_records[-1]
+            previous_source = latest.get("previous_source_text", "")
+            revised_source = latest.get("revised_source_text", "")
+            previous_translation = latest.get("previous_translated_text", "")
+            revised_translation = latest.get("revised_translated_text", "")
+            if previous_source and previous_source != revised_source:
+                term = changed_text(build_inline_diff(previous_source, revised_source).after)
+            if not term and previous_translation and previous_translation != revised_translation:
+                term = changed_text(build_inline_diff(previous_translation, revised_translation).after)
+            term = self._term_candidate_from_text(term)
+        self._append_live_terminology(term, source_label="修正记录")
+
+    def _append_live_terminology(self, term: str, *, source_label: str) -> None:
+        term = " ".join(str(term or "").strip().split())
+        if not term:
+            messagebox.showinfo("提示", f"没有可加入的术语，请先选中{source_label}中的术语。")
+            return
+        path = self._get_terminology_path() or self._default_live_terminology_path()
+        try:
+            changed = append_terminology_entry(path, term)
+            self.config.dictionary_path = path
+            self.terminology_path_var.set(str(path))
+            self.new_term_var.set("")
+            self.new_translation_var.set("")
+            self._refresh_live_terminology(path)
+            self.preview_terminology()
+        except Exception as error:
+            messagebox.showerror("错误", f"加入术语失败：{error}")
+            return
+        if changed:
+            self._set_status(f"已从{source_label}加入术语：{term}")
+        else:
+            self._set_status(f"术语已存在：{term}")
+
+    def _refresh_live_terminology(self, path: Path) -> None:
+        terminology = load_terminology(path)
+        if self.pipeline is not None:
+            self.pipeline.terminology = terminology
+            self.pipeline.dictionary = terminology.mappings
+            if self.pipeline.translator is not None:
+                self.pipeline.translator.terminology = terminology
+
+    def _default_live_terminology_path(self) -> Path:
+        return Path("tmp") / "live-terminology.txt"
+
+    def _selected_text(self, widget) -> str:
+        try:
+            return widget.get(tk.SEL_FIRST, tk.SEL_LAST).strip()
+        except tk.TclError:
+            return ""
+
+    def _term_candidate_from_text(self, text: str) -> str:
+        cleaned = " ".join(str(text or "").replace("[已修正]", "").replace("[临时]", "").split())
+        if not cleaned:
+            return ""
+        matches = []
+        pattern = r"[A-Za-z][A-Za-z0-9_+#.\-]*(?:\s+[A-Za-z][A-Za-z0-9_+#.\-]*){0,3}"
+        for match in re.finditer(pattern, cleaned):
+            candidate = match.group(0).strip(" ,.;:()[]{}")
+            if len(candidate) >= 2:
+                matches.append(candidate)
+        if matches:
+            return max(matches, key=len)
+        return cleaned[:80].strip()
 
     def clear_recap(self):
         self.recap_area.delete("1.0", tk.END)
@@ -2858,6 +3167,8 @@ class SimInterpGUI:
             return
         self.session_snapshot = snapshot
         self.recap_status_var.set(f"复盘：已导出 {len(result.files)} 个文件")
+        exported_segments = len(snapshot.segments)
+        self._render_competition_metrics(self.competition_metrics.set_exported_segment_count(exported_segments))
         self._set_status(f"会话已导出：{result.directory}")
         messagebox.showinfo("导出完成", f"已导出到：{result.directory}")
 
@@ -2927,8 +3238,52 @@ class SimInterpGUI:
         def _update():
             self.revision_records.append(record)
             self.revision_records = self.revision_records[-50:]
+            self.competition_metrics.record_revision()
+            self._update_showcase_summary()
             self._render_revisions()
         self.root.after(0, _update)
+
+    def _on_terminology_hits(self, record: dict[str, object]) -> None:
+        def _update():
+            hits = [hit for hit in record.get("hits", []) if isinstance(hit, dict)]
+            if not hits:
+                return
+            self.terminology_hit_records.append(record)
+            self.terminology_hit_records = self.terminology_hit_records[-80:]
+            self.terminology_hit_total += len(hits)
+            self.competition_metrics.record_terminology_hits(len(hits))
+            seen_terms = {term.casefold() for term in self.terminology_hit_terms}
+            for hit in hits:
+                term = str(hit.get("term", "")).strip()
+                if term and term.casefold() not in seen_terms:
+                    self.terminology_hit_terms.append(term)
+                    seen_terms.add(term.casefold())
+            self.terminology_hit_terms = self.terminology_hit_terms[-20:]
+            self._update_showcase_summary()
+            self._render_revisions()
+        self.root.after(0, _update)
+
+    def _reset_showcase_stats(self) -> None:
+        self.revision_records.clear()
+        self.terminology_hit_records.clear()
+        self.terminology_hit_total = 0
+        self.terminology_hit_terms.clear()
+        self.competition_metrics.reset()
+        self._render_competition_metrics(self.competition_metrics.snapshot())
+        self._update_showcase_summary()
+
+    def _update_showcase_summary(self) -> None:
+        source_revisions = sum(1 for record in self.revision_records if record.get("revision_type") == "source")
+        translation_revisions = sum(
+            1 for record in self.revision_records if record.get("revision_type") != "source"
+        )
+        recent_terms = "、".join(self.terminology_hit_terms[-3:])
+        summary = f"修正 {len(self.revision_records)}（原{source_revisions}/译{translation_revisions}） · 术语 {self.terminology_hit_total}"
+        if recent_terms:
+            if len(recent_terms) > 36:
+                recent_terms = recent_terms[:35].rstrip() + "..."
+            summary += f" · {recent_terms}"
+        self.revision_summary_var.set(summary)
 
     def _render_revisions(self):
         self.revision_area.delete("1.0", tk.END)
@@ -2952,17 +3307,60 @@ class SimInterpGUI:
             previous_translation = record.get("previous_translated_text", "")
             revised_translation = record.get("revised_translated_text", "")
             if previous_source and previous_source != revised_source:
-                self.revision_area.insert(tk.END, f"原文前：{previous_source}\n", "revision_before")
-                self.revision_area.insert(tk.END, f"原文后：{revised_source}\n", "revision_after")
+                source_diff = build_inline_diff(previous_source, revised_source)
+                self._insert_revision_diff_line("原文前：", source_diff.before, "revision_before", "revision_diff_before")
+                self._insert_revision_diff_line("原文后：", source_diff.after, "revision_after", "revision_diff_after")
             if previous_translation and previous_translation != revised_translation:
-                self.revision_area.insert(tk.END, f"译文前：{previous_translation}\n", "revision_before")
-                self.revision_area.insert(tk.END, f"译文后：{revised_translation}\n", "revision_after")
+                translation_diff = build_inline_diff(previous_translation, revised_translation)
+                self._insert_revision_diff_line(
+                    "译文前：",
+                    translation_diff.before,
+                    "revision_before",
+                    "revision_diff_before",
+                )
+                self._insert_revision_diff_line(
+                    "译文后：",
+                    translation_diff.after,
+                    "revision_after",
+                    "revision_diff_after",
+                )
+            hit_terms = self._terms_for_segment(segment_id)
+            if hit_terms:
+                self.revision_area.insert(tk.END, f"术语命中：{'、'.join(hit_terms)}\n", "terminology_hit")
             if not (
                 (previous_source and previous_source != revised_source)
                 or (previous_translation and previous_translation != revised_translation)
             ):
                 self.revision_area.insert(tk.END, "字幕已根据上下文重新稳定。\n", "revision_after")
         self.revision_area.see(tk.END)
+
+    def _insert_revision_diff_line(
+        self,
+        prefix: str,
+        chunks,
+        normal_tag: str,
+        changed_tag: str,
+    ) -> None:
+        self.revision_area.insert(tk.END, prefix, normal_tag)
+        for chunk in chunks:
+            self.revision_area.insert(tk.END, chunk.text, changed_tag if chunk.changed else normal_tag)
+        self.revision_area.insert(tk.END, "\n", normal_tag)
+
+    def _terms_for_segment(self, segment_id: str) -> list[str]:
+        terms: list[str] = []
+        seen: set[str] = set()
+        for record in self.terminology_hit_records:
+            if record.get("segment_id") != segment_id:
+                continue
+            for hit in record.get("hits", []):
+                if not isinstance(hit, dict):
+                    continue
+                term = str(hit.get("term", "")).strip()
+                key = term.casefold()
+                if term and key not in seen:
+                    terms.append(term)
+                    seen.add(key)
+        return terms
 
     def _on_subtitle_entry(
         self,
@@ -3000,14 +3398,16 @@ class SimInterpGUI:
         input_idx = self._get_device_index(input_val) if input_val else None
         
         self.config.input_device_index = input_idx
-        self.config.input_language = self.input_lang_var.get()
-        self.config.translation_language = self.target_lang_var.get()
+        self.config.input_language = self._current_input_language_code()
+        self.config.translation_language = self._current_target_language_code()
+        self._refresh_language_display()
         self.config.openai_model = self.translation_model_var.get()
         self.config.whisper_device = self.device_var.get()
         self.config.enable_translation = True
         self.config.enable_subtitle = True
-        self.config.enable_tts = False
         if not self._apply_asr_options():
+            return
+        if not self._apply_tts_options():
             return
         try:
             self.config.pause_threshold = float(self.pause_threshold_var.get())
@@ -3021,6 +3421,7 @@ class SimInterpGUI:
         self.is_paused = False
         self.start_btn.config(state=tk.DISABLED)
         self.mic_test_btn.config(state=tk.DISABLED)
+        self.demo_start_btn.config(state=tk.DISABLED)
         self._set_pause_disabled()
         self.stop_btn.config(
             bg="#dc2626",
@@ -3063,11 +3464,13 @@ class SimInterpGUI:
         self.asr_correction_check.config(state=tk.DISABLED)
         self.asr_correction_window_combo.config(state=tk.DISABLED)
         self.asr_correction_max_revisions_entry.config(state=tk.DISABLED)
+        self.stable_tts_check.config(state=tk.DISABLED)
+        self.tts_queue_max_entry.config(state=tk.DISABLED)
         
         # Clear subtitle and log areas
         self.subtitle_buffer.clear()
         self._render_subtitles()
-        self.revision_records.clear()
+        self._reset_showcase_stats()
         self._render_revisions()
         self.session_snapshot = None
         self.clear_recap()
@@ -3091,6 +3494,7 @@ class SimInterpGUI:
                 self.log_area,
                 self._on_subtitle_entry,
                 self._on_revision_record,
+                self._on_terminology_hits,
                 self._set_status,
                 self._on_audio_metrics,
                 self._on_pipeline_metrics,
@@ -3136,6 +3540,7 @@ class SimInterpGUI:
             logger.log_text("转录模型已加载。")
 
             translator = build_translator(self.config, client, terminology)
+            tts_engine = build_tts_engine(self.config, client)
 
             self.pipeline = InterpretationPipeline(
                 config=self.config,
@@ -3143,7 +3548,8 @@ class SimInterpGUI:
                 transcriber=transcriber,
                 dictionary=dictionary,
                 translator=translator,
-                tts_engine=None,
+                tts_engine=tts_engine,
+                terminology=terminology,
             )
             
             logger.log_text("流水线已创建。正在启动...")
@@ -3205,6 +3611,7 @@ class SimInterpGUI:
         self._reset_metrics_display()
         self.start_btn.config(state=tk.NORMAL, bg="#2563eb", fg="#ffffff")
         self.mic_test_btn.config(state=tk.NORMAL, text="测试麦克风")
+        self.demo_start_btn.config(state=tk.NORMAL)
         self._set_pause_disabled()
         self.stop_btn.config(
             state=tk.DISABLED,
@@ -3215,8 +3622,8 @@ class SimInterpGUI:
         )
         self.input_combo.config(state="readonly")
         self.scenario_preset_combo.config(state="readonly")
-        self.input_lang_combo.config(state=tk.NORMAL)
-        self.target_lang_combo.config(state=tk.NORMAL)
+        self.input_lang_combo.config(state="readonly")
+        self.target_lang_combo.config(state="readonly")
         self.asr_provider_combo.config(state="readonly")
         self.whisper_model_combo.config(state=tk.NORMAL)
         self.cloud_asr_model_entry.config(state=tk.NORMAL)
@@ -3248,6 +3655,8 @@ class SimInterpGUI:
         self.asr_correction_check.config(state=tk.NORMAL)
         self.asr_correction_window_combo.config(state="readonly")
         self.asr_correction_max_revisions_entry.config(state=tk.NORMAL)
+        self.stable_tts_check.config(state=tk.NORMAL)
+        self.tts_queue_max_entry.config(state=tk.NORMAL)
 
 def run_gui(config: AppConfig):
     root = tk.Tk()

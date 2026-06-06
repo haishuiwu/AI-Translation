@@ -48,12 +48,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--input-language",
         default="en",
-        help="Language code expected from the microphone input (e.g., en, zh).",
+        help="Language code expected from microphone input: auto, en, ja, ko, fr, es, or de.",
     )
     parser.add_argument(
         "--target-language",
         default="zh",
-        help="Language code or name for translation output.",
+        help="Language code or name for translation output. Defaults to zh.",
     )
     parser.add_argument(
         "--scenario-preset",
@@ -233,6 +233,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Playback speed multiplier for text-to-speech audio.",
+    )
+    parser.add_argument(
+        "--tts-queue-max",
+        type=int,
+        default=None,
+        help="Maximum stable translation speech tasks kept before older speech tasks are dropped.",
     )
     parser.add_argument(
         "--transcriber",

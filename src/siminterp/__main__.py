@@ -32,6 +32,7 @@ def build_translator(
         temperature=config.translation_temperature,
         scenario_preset=config.scenario_preset,
         terminology=terminology or TranslationTerminology(),
+        source_language=config.input_language,
     )
 
 
@@ -116,6 +117,7 @@ def main() -> None:
         dictionary=dictionary,
         translator=translator,
         tts_engine=tts_engine,
+        terminology=terminology,
     )
     pipeline.run()
 
