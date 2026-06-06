@@ -206,10 +206,11 @@ class SimInterpGUI:
         self.root.title("AI 同声传译助手")
         self.root.geometry("1280x820")
         self.root.minsize(1080, 720)
-        self.root.configure(bg="#f6f8fb")
+        self.root.configure(bg="#eef5f2")
         self.config = config
         self.pipeline: Optional[InterpretationPipeline] = None
         self.is_paused = False
+        self.subtitle_font_size_var = tk.StringVar(value=str(self.config.subtitle_font_size))
         self.status_var = tk.StringVar(value="就绪")
         self.audio_level_var = tk.StringVar(value="音量：等待输入")
         self.audio_quality_var = tk.StringVar(value="质量：等待输入")
@@ -257,31 +258,32 @@ class SimInterpGUI:
         self._is_testing_microphone = False
         self._configure_styles()
 
-        header = tk.Frame(self.root, bg="#f8fafc", height=74, bd=0, highlightthickness=1, highlightbackground="#e5e7eb")
+        header = tk.Frame(self.root, bg="#102a43", height=74, bd=0, highlightthickness=1, highlightbackground="#0b1f33")
         header.pack(fill="x")
         header.pack_propagate(False)
         tk.Label(
             header,
             text="AI 同声传译助手",
-            bg="#f8fafc",
-            fg="#111827",
+            bg="#102a43",
+            fg="#f8fafc",
             font=("", 13, "bold"),
         ).pack(side=tk.LEFT, padx=(28, 22), pady=(18, 0), anchor="n")
-        health_strip = tk.Frame(header, bg="#f8fafc")
+        health_strip = tk.Frame(header, bg="#102a43")
         health_strip.pack(side=tk.LEFT, fill="x", expand=True, padx=(0, 16), pady=(16, 0), anchor="n")
-        for variable in (
-            self.mic_health_var,
-            self.asr_health_var,
-            self.translation_health_var,
-            self.header_latency_var,
-            self.demo_health_var,
-            self.revision_summary_var,
-        ):
+        health_chips = (
+            (self.mic_health_var, "#dcfce7", "#14532d"),
+            (self.asr_health_var, "#dbeafe", "#1e3a8a"),
+            (self.translation_health_var, "#ede9fe", "#4c1d95"),
+            (self.header_latency_var, "#fef3c7", "#78350f"),
+            (self.demo_health_var, "#ccfbf1", "#134e4a"),
+            (self.revision_summary_var, "#ffedd5", "#7c2d12"),
+        )
+        for variable, chip_bg, chip_fg in health_chips:
             tk.Label(
                 health_strip,
                 textvariable=variable,
-                bg="#eef2ff",
-                fg="#334155",
+                bg=chip_bg,
+                fg=chip_fg,
                 font=("", 8, "bold"),
                 padx=9,
                 pady=5,
@@ -311,59 +313,74 @@ class SimInterpGUI:
         except tk.TclError:
             pass
 
-        style.configure("App.TFrame", background="#f6f8fb")
-        style.configure("Panel.TFrame", background="#ffffff")
-        style.configure("Muted.TFrame", background="#f8fafc")
-        style.configure("TLabel", background="#f6f8fb", foreground="#111827", font=("", 10))
-        style.configure("Panel.TLabel", background="#ffffff", foreground="#111827", font=("", 10))
-        style.configure("Title.TLabel", background="#f6f8fb", foreground="#111827", font=("", 18, "bold"))
-        style.configure("Section.TLabel", background="#ffffff", foreground="#374151", font=("", 10, "bold"))
-        style.configure("Muted.TLabel", background="#ffffff", foreground="#6b7280", font=("", 9))
-        style.configure("Status.TLabel", background="#eff6ff", foreground="#1e40af", font=("", 10))
-        style.configure("TNotebook", background="#f6f8fb", borderwidth=0, tabmargins=(24, 0, 0, 0))
-        style.configure("TNotebook.Tab", padding=(22, 12), font=("", 10, "bold"), background="#f8fafc", foreground="#334155", borderwidth=0)
+        style.configure("App.TFrame", background="#eef5f2")
+        style.configure("Panel.TFrame", background="#fbfcf8")
+        style.configure("Muted.TFrame", background="#f4faf7")
+        style.configure("TLabel", background="#eef5f2", foreground="#111827", font=("", 10))
+        style.configure("Panel.TLabel", background="#fbfcf8", foreground="#111827", font=("", 10))
+        style.configure("Title.TLabel", background="#eef5f2", foreground="#111827", font=("", 18, "bold"))
+        style.configure("Section.TLabel", background="#fbfcf8", foreground="#374151", font=("", 10, "bold"))
+        style.configure("Muted.TLabel", background="#fbfcf8", foreground="#6b7280", font=("", 9))
+        style.configure("Status.TLabel", background="#dcfce7", foreground="#14532d", font=("", 10))
+        style.configure("TNotebook", background="#eef5f2", borderwidth=0, tabmargins=(24, 4, 0, 0))
+        style.configure(
+            "TNotebook.Tab",
+            padding=(18, 9),
+            font=("", 10, "bold"),
+            background="#dce8e3",
+            foreground="#334155",
+            borderwidth=0,
+        )
         style.map(
             "TNotebook.Tab",
-            background=[("selected", "#eef4ff"), ("active", "#f1f5f9")],
-            foreground=[("selected", "#2563eb"), ("active", "#1e40af")],
+            background=[("selected", "#fef3c7"), ("active", "#e0f2fe")],
+            foreground=[("selected", "#78350f"), ("active", "#075985")],
+            padding=[("selected", (26, 14)), ("active", (22, 11)), ("!selected", (18, 9))],
+            font=[("selected", ("", 11, "bold")), ("!selected", ("", 10, "bold"))],
         )
         style.configure("TCombobox", padding=4)
         style.configure("Primary.TButton", padding=(14, 8), font=("", 10, "bold"))
         style.configure("Secondary.TButton", padding=(12, 8), font=("", 10))
 
     def _create_runtime_tab(self):
-        surface = tk.Frame(self.main_tab, bg="#f6f8fb")
+        surface = tk.Frame(self.main_tab, bg="#eef5f2")
         surface.pack(fill="both", expand=True)
         surface.grid_columnconfigure(0, weight=1)
         surface.grid_rowconfigure(0, weight=1)
 
-        body = tk.Frame(surface, bg="#f6f8fb")
+        body = tk.Frame(surface, bg="#eef5f2")
         body.grid(row=0, column=0, sticky="nsew", padx=20, pady=(18, 12))
         body.grid_columnconfigure(0, weight=1)
         body.grid_rowconfigure(0, weight=3)
         body.grid_rowconfigure(1, weight=2)
 
         def card(parent, row_index, column_index, title, accent, *, padx=(0, 0), pady=(0, 0)):
-            frame = tk.Frame(parent, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0")
+            frame = tk.Frame(parent, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#cbded6")
             frame.grid(row=row_index, column=column_index, sticky="nsew", padx=padx, pady=pady)
             frame.grid_columnconfigure(0, weight=1)
             frame.grid_rowconfigure(1, weight=1)
 
-            header = tk.Frame(frame, bg="#ffffff")
+            header = tk.Frame(frame, bg="#fbfcf8")
             header.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 10))
             header.grid_columnconfigure(1, weight=1)
+            accent_styles = {
+                "A": ("#ccfbf1", "#115e59"),
+                "L": ("#dbeafe", "#1d4ed8"),
+                "R": ("#ffedd5", "#c2410c"),
+            }
+            accent_bg, accent_fg = accent_styles.get(accent, ("#e0f2fe", "#075985"))
             tk.Label(
                 header,
                 text=accent,
-                bg="#ffffff",
-                fg="#2563eb",
+                bg=accent_bg,
+                fg=accent_fg,
                 font=("", 12, "bold"),
                 width=2,
             ).grid(row=0, column=0, sticky="w")
             tk.Label(
                 header,
                 text=title,
-                bg="#ffffff",
+                bg="#fbfcf8",
                 fg="#0f172a",
                 font=("", 12, "bold"),
             ).grid(row=0, column=1, sticky="w", padx=(6, 0))
@@ -374,9 +391,9 @@ class SimInterpGUI:
             subtitle_header,
             text="清空",
             command=self.clear_subtitles,
-            bg="#ffffff",
+            bg="#fbfcf8",
             fg="#475569",
-            activebackground="#f1f5f9",
+            activebackground="#e0f2fe",
             relief="flat",
             padx=10,
             pady=4,
@@ -385,9 +402,9 @@ class SimInterpGUI:
             subtitle_header,
             text="复制",
             command=self.copy_subtitles,
-            bg="#ffffff",
+            bg="#fbfcf8",
             fg="#475569",
-            activebackground="#f1f5f9",
+            activebackground="#e0f2fe",
             relief="flat",
             padx=10,
             pady=4,
@@ -396,7 +413,7 @@ class SimInterpGUI:
             subtitle_header,
             text="加入术语",
             command=self.add_current_subtitle_term,
-            bg="#ffffff",
+            bg="#fbfcf8",
             fg="#0f766e",
             activebackground="#f0fdfa",
             relief="flat",
@@ -406,8 +423,8 @@ class SimInterpGUI:
         tk.Label(
             subtitle_header,
             textvariable=self.subtitle_language_var,
-            bg="#eef2ff",
-            fg="#334155",
+            bg="#ccfbf1",
+            fg="#134e4a",
             font=("", 8, "bold"),
             padx=8,
             pady=4,
@@ -418,23 +435,23 @@ class SimInterpGUI:
             wrap="word",
             relief="flat",
             borderwidth=0,
-            font=("", 22),
-            bg="#0f172a",
-            fg="#f8fafc",
+            font=("", self.config.subtitle_font_size),
+            bg="#101820",
+            fg="#f7f3e8",
             insertbackground="#f8fafc",
             padx=24,
             pady=20,
         )
         self.subtitle_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
-        self.subtitle_area.tag_configure("placeholder", foreground="#94a3b8")
-        self.subtitle_area.tag_configure("subtitle_source", foreground="#94a3b8", font=("", 12))
-        self.subtitle_area.tag_configure("subtitle_partial", foreground="#bfdbfe")
-        self.subtitle_area.tag_configure("subtitle_final", foreground="#f8fafc")
-        self.subtitle_area.tag_configure("subtitle_translated", foreground="#f8fafc")
-        self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#78350f")
+        self.subtitle_area.tag_configure("placeholder", foreground="#9fb3c8")
+        self.subtitle_area.tag_configure("subtitle_source", foreground="#9fb3c8", font=("", max(10, self.config.subtitle_font_size - 8)))
+        self.subtitle_area.tag_configure("subtitle_partial", foreground="#7dd3fc")
+        self.subtitle_area.tag_configure("subtitle_final", foreground="#f7f3e8")
+        self.subtitle_area.tag_configure("subtitle_translated", foreground="#f7f3e8")
+        self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#7c2d12")
         self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
 
-        detail_grid = tk.Frame(body, bg="#f6f8fb")
+        detail_grid = tk.Frame(body, bg="#eef5f2")
         detail_grid.grid(row=1, column=0, sticky="nsew")
         detail_grid.grid_columnconfigure(0, weight=3)
         detail_grid.grid_columnconfigure(1, weight=2)
@@ -445,9 +462,9 @@ class SimInterpGUI:
             log_header,
             text="清空",
             command=self.clear_logs,
-            bg="#ffffff",
+            bg="#fbfcf8",
             fg="#475569",
-            activebackground="#f1f5f9",
+            activebackground="#e0f2fe",
             relief="flat",
             padx=10,
             pady=4,
@@ -456,9 +473,9 @@ class SimInterpGUI:
             log_header,
             text="复制",
             command=self.copy_logs,
-            bg="#ffffff",
+            bg="#fbfcf8",
             fg="#475569",
-            activebackground="#f1f5f9",
+            activebackground="#e0f2fe",
             relief="flat",
             padx=10,
             pady=4,
@@ -470,8 +487,8 @@ class SimInterpGUI:
             relief="flat",
             borderwidth=0,
             font=("", 10),
-            bg="#f8fafc",
-            fg="#334155",
+            bg="#f1f8ff",
+            fg="#1e3a5f",
             insertbackground="#334155",
             padx=16,
             pady=14,
@@ -485,9 +502,9 @@ class SimInterpGUI:
             revision_header,
             text="清空",
             command=self.clear_revisions,
-            bg="#ffffff",
+            bg="#fbfcf8",
             fg="#475569",
-            activebackground="#f1f5f9",
+            activebackground="#ffedd5",
             relief="flat",
             padx=10,
             pady=4,
@@ -496,9 +513,9 @@ class SimInterpGUI:
             revision_header,
             text="复制",
             command=self.copy_revisions,
-            bg="#ffffff",
+            bg="#fbfcf8",
             fg="#475569",
-            activebackground="#f1f5f9",
+            activebackground="#ffedd5",
             relief="flat",
             padx=10,
             pady=4,
@@ -507,7 +524,7 @@ class SimInterpGUI:
             revision_header,
             text="加入术语",
             command=self.add_current_revision_term,
-            bg="#ffffff",
+            bg="#fbfcf8",
             fg="#0f766e",
             activebackground="#f0fdfa",
             relief="flat",
@@ -536,7 +553,7 @@ class SimInterpGUI:
         self.revision_area.tag_configure("terminology_hit", foreground="#0f766e", font=("", 10, "bold"))
         self.revision_area.insert(tk.END, "自动修正记录将显示在这里...", "placeholder")
 
-        bottom = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0", height=148)
+        bottom = tk.Frame(surface, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#cbded6", height=148)
         bottom.grid(row=1, column=0, sticky="ew")
         bottom.grid_columnconfigure(2, weight=1)
         bottom.grid_propagate(False)
@@ -560,8 +577,8 @@ class SimInterpGUI:
         tk.Label(
             bottom,
             textvariable=self.input_device_state_var,
-            bg="#f1f5f9",
-            fg="#475569",
+            bg="#e0f2fe",
+            fg="#075985",
             font=("", 9, "bold"),
             padx=14,
             pady=7,
@@ -569,7 +586,7 @@ class SimInterpGUI:
             justify="left",
         ).grid(row=0, column=1, pady=18, sticky="w")
 
-        metrics = tk.Frame(bottom, bg="#ffffff")
+        metrics = tk.Frame(bottom, bg="#fbfcf8")
         metrics.grid(row=0, column=2, sticky="ew", padx=(12, 12), pady=8)
         metrics.grid_columnconfigure(0, weight=1)
         metrics.grid_columnconfigure(1, weight=1)
@@ -600,7 +617,7 @@ class SimInterpGUI:
             tk.Label(
                 metrics,
                 textvariable=variable,
-                bg="#ffffff",
+                bg="#fbfcf8",
                 fg="#475569",
                 font=("", 8),
                 anchor="w",
@@ -608,16 +625,16 @@ class SimInterpGUI:
                 wraplength=280,
             ).grid(row=index // 2 + 1, column=index % 2, sticky="ew", padx=(0, 10), pady=1)
 
-        actions = tk.Frame(bottom, bg="#ffffff")
+        actions = tk.Frame(bottom, bg="#fbfcf8")
         actions.grid(row=0, column=3, padx=22, pady=12, sticky="e")
 
         self.mic_test_btn = tk.Button(
             actions,
             text="测试麦克风",
             command=self.start_microphone_test,
-            bg="#ffffff",
-            fg="#334155",
-            activebackground="#f1f5f9",
+            bg="#eff6ff",
+            fg="#1e3a8a",
+            activebackground="#dbeafe",
             relief="solid",
             bd=1,
             padx=12,
@@ -629,9 +646,9 @@ class SimInterpGUI:
             actions,
             text="字幕窗",
             command=self.open_subtitle_window,
-            bg="#ffffff",
-            fg="#334155",
-            activebackground="#f1f5f9",
+            bg="#fef3c7",
+            fg="#78350f",
+            activebackground="#fde68a",
             relief="solid",
             bd=1,
             padx=12,
@@ -643,7 +660,7 @@ class SimInterpGUI:
             actions,
             text="清空",
             command=self.clear_subtitles,
-            bg="#ffffff",
+            bg="#f8fafc",
             fg="#334155",
             activebackground="#f1f5f9",
             relief="solid",
@@ -718,12 +735,12 @@ class SimInterpGUI:
         self.stop_btn.pack(side=tk.LEFT)
 
     def _create_recap_tab(self):
-        surface = tk.Frame(self.recap_tab, bg="#f6f8fb")
+        surface = tk.Frame(self.recap_tab, bg="#eef5f2")
         surface.pack(fill="both", expand=True, padx=20, pady=18)
         surface.grid_columnconfigure(0, weight=1)
         surface.grid_rowconfigure(1, weight=1)
 
-        toolbar = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0")
+        toolbar = tk.Frame(surface, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#cbded6")
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 14))
         toolbar.grid_columnconfigure(4, weight=1)
 
@@ -746,9 +763,9 @@ class SimInterpGUI:
             toolbar,
             text="生成复盘",
             command=self.generate_recap,
-            bg="#ffffff",
-            fg="#334155",
-            activebackground="#f1f5f9",
+            bg="#ecfdf5",
+            fg="#14532d",
+            activebackground="#dcfce7",
             relief="solid",
             bd=1,
             padx=14,
@@ -760,9 +777,9 @@ class SimInterpGUI:
             toolbar,
             text="复制",
             command=self.copy_recap,
-            bg="#ffffff",
-            fg="#334155",
-            activebackground="#f1f5f9",
+            bg="#eff6ff",
+            fg="#1e3a8a",
+            activebackground="#dbeafe",
             relief="solid",
             bd=1,
             padx=14,
@@ -773,7 +790,7 @@ class SimInterpGUI:
             toolbar,
             text="清空",
             command=self.clear_recap,
-            bg="#ffffff",
+            bg="#f8fafc",
             fg="#334155",
             activebackground="#f1f5f9",
             relief="solid",
@@ -785,13 +802,13 @@ class SimInterpGUI:
         tk.Label(
             toolbar,
             textvariable=self.recap_status_var,
-            bg="#ffffff",
+            bg="#fbfcf8",
             fg="#475569",
             font=("", 9, "bold"),
             anchor="e",
         ).grid(row=0, column=4, padx=(10, 16), pady=14, sticky="e")
 
-        recap_card = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0")
+        recap_card = tk.Frame(surface, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#cbded6")
         recap_card.grid(row=1, column=0, sticky="nsew")
         recap_card.grid_columnconfigure(0, weight=1)
         recap_card.grid_rowconfigure(0, weight=1)
@@ -802,7 +819,7 @@ class SimInterpGUI:
             relief="flat",
             borderwidth=0,
             font=("", 11),
-            bg="#f8fafc",
+            bg="#f8fbf7",
             fg="#1f2937",
             insertbackground="#1f2937",
             padx=18,
@@ -813,12 +830,12 @@ class SimInterpGUI:
         self.recap_area.insert(tk.END, "会话复盘将显示在这里...", "placeholder")
 
     def _create_settings_tab_v2(self):
-        surface = tk.Frame(self.settings_tab, bg="#f6f8fb")
+        surface = tk.Frame(self.settings_tab, bg="#eef5f2")
         surface.pack(fill="both", expand=True)
 
-        canvas = tk.Canvas(surface, bg="#f6f8fb", bd=0, highlightthickness=0)
+        canvas = tk.Canvas(surface, bg="#eef5f2", bd=0, highlightthickness=0)
         scrollbar = ttk.Scrollbar(surface, orient="vertical", command=canvas.yview)
-        content = tk.Frame(canvas, bg="#f6f8fb")
+        content = tk.Frame(canvas, bg="#eef5f2")
         content_window = canvas.create_window((0, 0), window=content, anchor="nw")
 
         def update_scroll_region(_event):
@@ -857,12 +874,12 @@ class SimInterpGUI:
         content.grid_columnconfigure(1, weight=1, uniform="settings")
 
         def create_card(title, accent="#2563eb"):
-            frame = tk.Frame(content, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0")
+            frame = tk.Frame(content, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#cbded6")
             frame.grid_columnconfigure(1, weight=1)
             tk.Label(
                 frame,
                 text=title,
-                bg="#ffffff",
+                bg="#fbfcf8",
                 fg=accent,
                 font=("", 12, "bold"),
                 anchor="w",
@@ -877,7 +894,7 @@ class SimInterpGUI:
                 bd=1,
                 highlightthickness=1,
                 highlightbackground="#dbe3ef",
-                highlightcolor="#2563eb",
+                highlightcolor="#0f766e",
                 bg="#ffffff",
                 fg="#0f172a",
                 insertbackground="#0f172a",
@@ -898,9 +915,9 @@ class SimInterpGUI:
                 parent,
                 text=text,
                 variable=variable,
-                bg="#ffffff",
+                bg="#fbfcf8",
                 fg="#334155",
-                activebackground="#ffffff",
+                activebackground="#fbfcf8",
                 selectcolor="#ffffff",
                 anchor="w",
                 font=("", 9, "bold"),
@@ -910,7 +927,7 @@ class SimInterpGUI:
             tk.Label(
                 parent,
                 text=label_text,
-                bg="#ffffff",
+                bg="#fbfcf8",
                 fg="#334155",
                 font=("", 9, "bold"),
                 anchor="w",
@@ -1123,9 +1140,14 @@ class SimInterpGUI:
         subtitle_card, subtitle_row = create_card("字幕设置")
         subtitle_card.grid(row=2, column=1, sticky="new", padx=(8, 0), pady=(0, 16))
 
-        self.subtitle_font_size_var = tk.StringVar(value=str(self.config.subtitle_font_size))
-        self.subtitle_font_size_entry = entry(subtitle_card, self.subtitle_font_size_var)
-        add_field(subtitle_card, subtitle_row, "字体大小", self.subtitle_font_size_entry)
+        self.subtitle_font_size_combo = combo(
+            subtitle_card,
+            self.subtitle_font_size_var,
+            ["12", "14", "16", "18", "20", "22", "24", "26", "28", "30", "32", "34", "36"],
+            True,
+        )
+        self.subtitle_font_size_combo.bind("<<ComboboxSelected>>", self._on_subtitle_font_size_selected)
+        add_field(subtitle_card, subtitle_row, "中文字幕字号", self.subtitle_font_size_combo)
 
         self.subtitle_max_lines_var = tk.StringVar(value=str(self.config.subtitle_max_lines))
         self.subtitle_max_lines_combo = combo(subtitle_card, self.subtitle_max_lines_var, ["3", "4", "5", "6"], True)
@@ -2738,6 +2760,20 @@ class SimInterpGUI:
     def _get_subtitle_max_lines(self) -> int:
         return max(3, min(6, int(self.subtitle_max_lines_var.get())))
 
+    def _on_subtitle_font_size_selected(self, _event=None) -> None:
+        self._apply_subtitle_options()
+
+    def _apply_subtitle_text_style(self, font_size: int) -> None:
+        if not hasattr(self, "subtitle_area"):
+            return
+        source_font_size = max(10, font_size - 8)
+        self.subtitle_area.configure(font=("", font_size))
+        self.subtitle_area.tag_configure("subtitle_source", foreground="#9fb3c8", font=("", source_font_size))
+        self.subtitle_area.tag_configure("subtitle_partial", foreground="#7dd3fc")
+        self.subtitle_area.tag_configure("subtitle_final", foreground="#f7f3e8")
+        self.subtitle_area.tag_configure("subtitle_translated", foreground="#f7f3e8")
+        self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#7c2d12")
+
     def _on_scenario_preset_selected(self, _event=None) -> None:
         scenario_key = normalize_scenario_preset(self.scenario_preset_var.get())
         scenario = scenario_values(scenario_key)
@@ -2991,6 +3027,7 @@ class SimInterpGUI:
         self.config.subtitle_max_lines = max_lines
         self.config.subtitle_bilingual = bool(self.subtitle_bilingual_var.get())
         self.config.subtitle_always_on_top = bool(self.subtitle_top_var.get())
+        self.subtitle_font_size_var.set(str(font_size))
 
         if self.subtitle_buffer.max_lines != max_lines:
             current_entries = self.subtitle_buffer.entries()[-max_lines:]
@@ -3004,6 +3041,7 @@ class SimInterpGUI:
                 )
             self.subtitle_window.buffer = self.subtitle_buffer
 
+        self._apply_subtitle_text_style(font_size)
         self.subtitle_window.set_font_size(font_size)
         self.subtitle_window.set_show_source(self.config.subtitle_bilingual)
         self.subtitle_window.set_always_on_top(self.config.subtitle_always_on_top)
