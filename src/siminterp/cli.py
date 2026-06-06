@@ -124,13 +124,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--subtitle-font-size",
         type=int,
         default=20,
-        help="Font size for the floating subtitle window.",
+        help="Font size for subtitles, from 8 to 36.",
     )
     parser.add_argument(
         "--subtitle-max-lines",
         type=int,
         default=4,
-        help="Number of recent subtitle lines to keep visible, from 3 to 6.",
+        help="Number of recent lines shown in the floating subtitle window, from 3 to 6.",
     )
     parser.add_argument(
         "--subtitle-bilingual",

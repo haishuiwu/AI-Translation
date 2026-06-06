@@ -129,7 +129,7 @@ def assess_crosstalk_risk(
         level="low",
         requires_confirmation=False,
         message="当前输入/输出组合串音风险较低。",
-        recommendation="语音演示可以继续，比赛现场建议优先使用耳机或独立输出设备。",
+        recommendation="语音演示可以继续，现场建议优先使用耳机或独立输出设备。",
     )
 
 

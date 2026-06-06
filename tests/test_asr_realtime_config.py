@@ -11,6 +11,27 @@ from src.siminterp.config import build_config
 
 
 class ASRRealtimeConfigTests(unittest.TestCase):
+    def test_subtitle_font_size_allows_smaller_readable_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--subtitle-font-size",
+                    "6",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertEqual(config.subtitle_font_size, 8)
+
     def test_balanced_preset_fills_unspecified_asr_options(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             args = parse_args(
