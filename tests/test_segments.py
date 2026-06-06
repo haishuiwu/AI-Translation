@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime
 
 from src.siminterp.segments import SegmentStore
 
@@ -88,6 +89,32 @@ class SegmentStoreTests(unittest.TestCase):
         self.assertEqual(final.source_text, "hello world")
         self.assertEqual(final.translated_text, "你好，世界")
         self.assertEqual(final.status, "translated")
+
+    def test_snapshot_excludes_partial_and_copies_revision_history(self) -> None:
+        store = SegmentStore()
+        first = store.add("doctor compose", "医生组成")
+        partial = store.add_partial("pending", "待定")
+        first.created_at = datetime(2026, 6, 6, 10, 0, 0)
+
+        store.apply_revisions(
+            [
+                {
+                    "segment_id": first.segment_id,
+                    "source_text": "Docker Compose",
+                    "translated_text": "Docker Compose",
+                    "changed": True,
+                }
+            ]
+        )
+
+        snapshot = store.snapshot()
+
+        self.assertEqual([segment.segment_id for segment in snapshot.segments], [first.segment_id])
+        self.assertEqual(snapshot.created_at, first.created_at)
+        self.assertEqual(snapshot.segments[0].source_text, "Docker Compose")
+        self.assertEqual(snapshot.segments[0].revision_count, 1)
+        self.assertEqual(snapshot.segments[0].revision_history[0].segment_id, first.segment_id)
+        self.assertNotEqual(snapshot.segments[0].segment_id, partial.segment_id)
 
 
 if __name__ == "__main__":

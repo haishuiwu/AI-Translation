@@ -92,6 +92,15 @@ def main() -> None:
 
     client = OpenAI(api_key=config.api_key, base_url=config.base_url)
     transcriber = create_transcriber(config)
+    fallback_reason = getattr(transcriber, "fallback_reason", "")
+    if fallback_reason:
+        logger.log_panel(
+            f"{fallback_reason} 已降级到本地 faster-whisper。",
+            "ASR",
+            "yellow",
+        )
+    if getattr(config, "demo_mode", False):
+        logger.log_panel("Demo mode enabled with recommended realtime settings.", "DEMO", "cyan")
     translator = build_translator(config, client, terminology)
     tts_engine = build_tts_engine(config, client)
 

@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
+from tkinter import ttk, scrolledtext, messagebox, filedialog
 import threading
 import os
 import time
@@ -17,6 +17,7 @@ from .pipeline import InterpretationPipeline
 from .logging_utils import RichLogger
 from .transcription.engines import create_transcriber
 from .dictionary import build_asr_initial_prompt, load_terminology, terminology_source_terms
+from .exporters import export_session
 from .openai_models import TRANSLATION_MODELS
 from .scenario_presets import (
     SCENARIO_PRESET_LABELS,
@@ -24,6 +25,8 @@ from .scenario_presets import (
     scenario_label,
     scenario_values,
 )
+from .segments import SessionSnapshot
+from .stability import ProviderHealth, friendly_error_message
 from .subtitles import SubtitleBuffer
 from .subtitle_window import SubtitleWindow
 from .__main__ import build_translator
@@ -120,14 +123,25 @@ class GuiLogger(RichLogger):
     def log_pipeline_metrics(self, metrics: PipelineMetrics) -> None:
         self.pipeline_metrics_callback(metrics)
 
+    def log_provider_health(self, health: ProviderHealth) -> None:
+        self.pipeline_metrics_callback(
+            PipelineMetrics(
+                stage="health",
+                asr_status=health.message if health.name == "asr" else "",
+                translation_status=health.message if health.name == "translation" else "",
+                mic_status=health.message if health.name == "mic" else "",
+                demo_status=health.message if health.name == "demo" else "",
+            )
+        )
+
     def log_panel(self, message: str, title: str, style: str) -> None:
         super().log_panel(message, title, style)
         if title == "ERROR":
-            self.status_callback(f"错误：{message}")
+            self.status_callback(f"错误：{friendly_error_message(message)}")
         elif title == "CORRECTION":
             self.status_callback("修正跳过，主字幕流程继续")
         elif title == "ASR":
-            self.status_callback("识别纠错跳过，主字幕流程继续")
+            self.status_callback(message)
         elif title == "ACTION":
             self.status_callback(message)
         self._append_text(self.log_widget, f"[{title}] {message}\n")
@@ -166,8 +180,18 @@ class SimInterpGUI:
         self.latency_state_var = tk.StringVar(value="耗时：等待数据")
         self.queue_state_var = tk.StringVar(value="队列：0 / 0 / 0")
         self.asr_mode_var = tk.StringVar(value="ASR：等待启动")
+        self.asr_health_var = tk.StringVar(value="ASR：等待启动")
+        self.translation_health_var = tk.StringVar(value="翻译：等待启动")
+        self.mic_health_var = tk.StringVar(value="麦克风：等待启动")
+        self.header_latency_var = tk.StringVar(value="延迟：等待数据")
+        self.demo_health_var = tk.StringVar(
+            value="演示：已启用" if getattr(self.config, "demo_mode", False) else "演示：未启用"
+        )
+        self.recap_status_var = tk.StringVar(value="复盘：等待会话")
         self.revision_records: list[dict[str, str]] = []
         self.subtitle_buffer = SubtitleBuffer(max_lines=self.config.subtitle_max_lines)
+        self.session_snapshot: SessionSnapshot | None = None
+        self._is_generating_recap = False
         self.subtitle_window = SubtitleWindow(
             root=self.root,
             buffer=self.subtitle_buffer,
@@ -191,6 +215,25 @@ class SimInterpGUI:
             fg="#111827",
             font=("", 13, "bold"),
         ).pack(side=tk.LEFT, padx=(28, 22), pady=(18, 0), anchor="n")
+        health_strip = tk.Frame(header, bg="#f8fafc")
+        health_strip.pack(side=tk.LEFT, fill="x", expand=True, padx=(0, 16), pady=(16, 0), anchor="n")
+        for variable in (
+            self.mic_health_var,
+            self.asr_health_var,
+            self.translation_health_var,
+            self.header_latency_var,
+            self.demo_health_var,
+        ):
+            tk.Label(
+                health_strip,
+                textvariable=variable,
+                bg="#eef2ff",
+                fg="#334155",
+                font=("", 8, "bold"),
+                padx=9,
+                pady=5,
+                anchor="w",
+            ).pack(side=tk.LEFT, padx=(0, 8))
 
         # Setup Notebook (Tabs)
         self.notebook = ttk.Notebook(self.root)
@@ -198,12 +241,15 @@ class SimInterpGUI:
         
         self.main_tab = ttk.Frame(self.notebook, style="App.TFrame")
         self.settings_tab = ttk.Frame(self.notebook, style="App.TFrame")
+        self.recap_tab = ttk.Frame(self.notebook, style="App.TFrame")
         
         self.notebook.add(self.main_tab, text='  主界面  ')
         self.notebook.add(self.settings_tab, text='  设置  ')
+        self.notebook.add(self.recap_tab, text='  复盘  ')
         
         self._create_runtime_tab()
         self._create_settings_tab_v2()
+        self._create_recap_tab()
 
     def _configure_styles(self):
         style = ttk.Style(self.root)
@@ -564,6 +610,101 @@ class SimInterpGUI:
             font=("", 10, "bold"),
         )
         self.stop_btn.pack(side=tk.LEFT)
+
+    def _create_recap_tab(self):
+        surface = tk.Frame(self.recap_tab, bg="#f6f8fb")
+        surface.pack(fill="both", expand=True, padx=20, pady=18)
+        surface.grid_columnconfigure(0, weight=1)
+        surface.grid_rowconfigure(1, weight=1)
+
+        toolbar = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0")
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        toolbar.grid_columnconfigure(4, weight=1)
+
+        self.export_session_btn = tk.Button(
+            toolbar,
+            text="导出记录",
+            command=self.export_session_records,
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=16,
+            pady=9,
+            font=("", 10, "bold"),
+        )
+        self.export_session_btn.grid(row=0, column=0, padx=(16, 8), pady=14, sticky="w")
+
+        self.recap_btn = tk.Button(
+            toolbar,
+            text="生成复盘",
+            command=self.generate_recap,
+            bg="#ffffff",
+            fg="#334155",
+            activebackground="#f1f5f9",
+            relief="solid",
+            bd=1,
+            padx=14,
+            pady=8,
+        )
+        self.recap_btn.grid(row=0, column=1, padx=(0, 8), pady=14, sticky="w")
+
+        tk.Button(
+            toolbar,
+            text="复制",
+            command=self.copy_recap,
+            bg="#ffffff",
+            fg="#334155",
+            activebackground="#f1f5f9",
+            relief="solid",
+            bd=1,
+            padx=14,
+            pady=8,
+        ).grid(row=0, column=2, padx=(0, 8), pady=14, sticky="w")
+
+        tk.Button(
+            toolbar,
+            text="清空",
+            command=self.clear_recap,
+            bg="#ffffff",
+            fg="#334155",
+            activebackground="#f1f5f9",
+            relief="solid",
+            bd=1,
+            padx=14,
+            pady=8,
+        ).grid(row=0, column=3, padx=(0, 8), pady=14, sticky="w")
+
+        tk.Label(
+            toolbar,
+            textvariable=self.recap_status_var,
+            bg="#ffffff",
+            fg="#475569",
+            font=("", 9, "bold"),
+            anchor="e",
+        ).grid(row=0, column=4, padx=(10, 16), pady=14, sticky="e")
+
+        recap_card = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0")
+        recap_card.grid(row=1, column=0, sticky="nsew")
+        recap_card.grid_columnconfigure(0, weight=1)
+        recap_card.grid_rowconfigure(0, weight=1)
+
+        self.recap_area = scrolledtext.ScrolledText(
+            recap_card,
+            wrap="word",
+            relief="flat",
+            borderwidth=0,
+            font=("", 11),
+            bg="#f8fafc",
+            fg="#1f2937",
+            insertbackground="#1f2937",
+            padx=18,
+            pady=16,
+        )
+        self.recap_area.grid(row=0, column=0, sticky="nsew", padx=18, pady=18)
+        self.recap_area.tag_configure("placeholder", foreground="#94a3b8")
+        self.recap_area.insert(tk.END, "会话复盘将显示在这里...", "placeholder")
 
     def _create_settings_tab_v2(self):
         surface = tk.Frame(self.settings_tab, bg="#f6f8fb")
@@ -2261,7 +2402,10 @@ class SimInterpGUI:
                 parts.append(f"翻译 {metrics.translation_ms:.0f}ms")
             if metrics.total_ms is not None:
                 parts.append(f"总延迟 {metrics.total_ms / 1000:.1f}s")
-            self.latency_state_var.set("耗时：" + (" / ".join(parts) if parts else "等待数据"))
+            latency_text = "耗时：" + (" / ".join(parts) if parts else "等待数据")
+            self.latency_state_var.set(latency_text)
+            if metrics.total_ms is not None:
+                self.header_latency_var.set(f"延迟：{metrics.total_ms / 1000:.1f}s")
             self.queue_state_var.set(
                 "队列：音频 {audio} / 识别 {transcript} / 翻译 {translation}".format(
                     audio=metrics.audio_queue,
@@ -2269,6 +2413,14 @@ class SimInterpGUI:
                     translation=metrics.translation_queue,
                 )
             )
+            if metrics.asr_status:
+                self.asr_health_var.set(f"ASR：{metrics.asr_status}")
+            if metrics.translation_status:
+                self.translation_health_var.set(f"翻译：{metrics.translation_status}")
+            if metrics.mic_status:
+                self.mic_health_var.set(f"麦克风：{metrics.mic_status}")
+            if metrics.demo_status:
+                self.demo_health_var.set(f"演示：{metrics.demo_status}")
         self.root.after(0, _update)
 
     def _reset_metrics_display(self) -> None:
@@ -2283,6 +2435,13 @@ class SimInterpGUI:
         self.latency_state_var.set("耗时：等待数据")
         self.queue_state_var.set("队列：0 / 0 / 0")
         self.asr_mode_var.set("ASR：等待启动")
+        self.asr_health_var.set("ASR：等待启动")
+        self.translation_health_var.set("翻译：等待启动")
+        self.mic_health_var.set("麦克风：等待启动")
+        self.header_latency_var.set("延迟：等待数据")
+        self.demo_health_var.set(
+            "演示：已启用" if getattr(self.config, "demo_mode", False) else "演示：未启用"
+        )
 
     def start_microphone_test(self) -> None:
         if self.pipeline is not None:
@@ -2516,20 +2675,35 @@ class SimInterpGUI:
         asr_provider = self.asr_provider_var.get().strip() or "local_faster_whisper"
         cloud_asr_model = self.cloud_asr_model_var.get().strip() or "whisper-1"
         cloud_asr_base_url = self.cloud_asr_base_url_var.get().strip() or None
+        fallback_enabled = bool(getattr(self.config, "asr_fallback_enabled", True))
         if asr_provider == "cloud_openai" and not (self.config.cloud_asr_api_key or "").strip():
-            self.log_area.insert(
-                tk.END,
-                "错误：云端 ASR 需要在设置页配置 CLOUD_ASR_API_KEY，不会自动复用 OPENAI_API_KEY。\n",
-            )
-            self.log_area.see(tk.END)
-            return False
+            if fallback_enabled:
+                self.log_area.insert(
+                    tk.END,
+                    "提示：云端 ASR 未配置 CLOUD_ASR_API_KEY，将自动降级到本地 faster-whisper。\n",
+                )
+                asr_provider = "local_faster_whisper"
+            else:
+                self.log_area.insert(
+                    tk.END,
+                    "错误：云端 ASR 需要在设置页配置 CLOUD_ASR_API_KEY，不会自动复用 OPENAI_API_KEY。\n",
+                )
+                self.log_area.see(tk.END)
+                return False
         if asr_provider == "dashscope_realtime" and not (self.config.dashscope_asr_api_key or "").strip():
-            self.log_area.insert(
-                tk.END,
-                "错误：DashScope 实时 ASR 需要在设置页配置 DASHSCOPE_ASR_API_KEY。\n",
-            )
-            self.log_area.see(tk.END)
-            return False
+            if fallback_enabled:
+                self.log_area.insert(
+                    tk.END,
+                    "提示：DashScope 实时 ASR 未配置 DASHSCOPE_ASR_API_KEY，将自动降级到本地 faster-whisper。\n",
+                )
+                asr_provider = "local_faster_whisper"
+            else:
+                self.log_area.insert(
+                    tk.END,
+                    "错误：DashScope 实时 ASR 需要在设置页配置 DASHSCOPE_ASR_API_KEY。\n",
+                )
+                self.log_area.see(tk.END)
+                return False
 
         capture_mode = self.capture_mode_var.get().strip() or "legacy"
         if asr_provider == "dashscope_realtime":
@@ -2655,6 +2829,99 @@ class SimInterpGUI:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(content)
+
+    def clear_recap(self):
+        self.recap_area.delete("1.0", tk.END)
+        self.recap_area.insert(tk.END, "会话复盘将显示在这里...", "placeholder")
+        self.recap_status_var.set("复盘：等待会话")
+
+    def copy_recap(self):
+        content = self.recap_area.get("1.0", tk.END).strip()
+        if not content or content == "会话复盘将显示在这里...":
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+
+    def export_session_records(self):
+        snapshot = self._current_session_snapshot()
+        if snapshot is None or snapshot.is_empty:
+            messagebox.showinfo("提示", "当前没有可导出的会话记录。")
+            return
+        directory = filedialog.askdirectory(title="选择导出目录")
+        if not directory:
+            return
+        try:
+            result = export_session(snapshot, Path(directory))
+        except Exception as error:
+            messagebox.showerror("错误", f"导出失败：{error}")
+            self.recap_status_var.set("复盘：导出失败")
+            return
+        self.session_snapshot = snapshot
+        self.recap_status_var.set(f"复盘：已导出 {len(result.files)} 个文件")
+        self._set_status(f"会话已导出：{result.directory}")
+        messagebox.showinfo("导出完成", f"已导出到：{result.directory}")
+
+    def generate_recap(self):
+        if self._is_generating_recap:
+            return
+        snapshot = self._current_session_snapshot()
+        if snapshot is None or snapshot.is_empty:
+            messagebox.showinfo("提示", "当前没有可复盘的会话记录。")
+            return
+        self.session_snapshot = snapshot
+        self._is_generating_recap = True
+        self.recap_btn.config(state=tk.DISABLED, text="生成中")
+        self.recap_status_var.set("复盘：正在生成")
+        self.recap_area.delete("1.0", tk.END)
+        self.recap_area.insert(tk.END, "正在生成复盘...\n")
+        threading.Thread(target=self._generate_recap_worker, args=(snapshot,), daemon=True).start()
+
+    def _generate_recap_worker(self, snapshot: SessionSnapshot) -> None:
+        try:
+            translator = self._current_translator()
+            if translator is None:
+                raise RuntimeError("翻译模型未启用，无法生成复盘。")
+            recap = translator.generate_session_recap(
+                snapshot,
+                target_language=self.config.translation_language,
+                topic=self.config.topic,
+            ).strip()
+        except Exception as error:
+            error_message = str(error)
+            self.root.after(0, lambda: self._finish_recap_error(error_message))
+            return
+        self.root.after(0, lambda: self._finish_recap_success(recap))
+
+    def _finish_recap_success(self, recap: str) -> None:
+        self._is_generating_recap = False
+        self.recap_btn.config(state=tk.NORMAL, text="生成复盘")
+        self.recap_area.delete("1.0", tk.END)
+        self.recap_area.insert(tk.END, recap or "无")
+        self.recap_area.see(tk.END)
+        self.recap_status_var.set("复盘：已生成")
+        self._set_status("会话复盘已生成")
+
+    def _finish_recap_error(self, error: str) -> None:
+        self._is_generating_recap = False
+        self.recap_btn.config(state=tk.NORMAL, text="生成复盘")
+        self.recap_area.delete("1.0", tk.END)
+        self.recap_area.insert(tk.END, f"复盘生成失败：{error}")
+        self.recap_status_var.set("复盘：生成失败")
+        self._set_status(f"复盘生成失败：{error}")
+
+    def _current_session_snapshot(self) -> SessionSnapshot | None:
+        if self.pipeline is not None:
+            snapshot = self.pipeline.segment_store.snapshot()
+            if not snapshot.is_empty:
+                return snapshot
+        return self.session_snapshot
+
+    def _current_translator(self):
+        if self.pipeline is not None and self.pipeline.translator is not None:
+            return self.pipeline.translator
+        client = OpenAI(api_key=self.config.api_key, base_url=self.config.base_url)
+        terminology = load_terminology(self.config.dictionary_path)
+        return build_translator(self.config, client, terminology)
 
     def _on_revision_record(self, record: dict[str, str]) -> None:
         def _update():
@@ -2802,6 +3069,8 @@ class SimInterpGUI:
         self._render_subtitles()
         self.revision_records.clear()
         self._render_revisions()
+        self.session_snapshot = None
+        self.clear_recap()
         self._reset_metrics_display()
         self.log_area.delete('1.0', tk.END)
         self.log_area.insert(tk.END, "正在初始化... 请稍候。\n")
@@ -2852,6 +3121,17 @@ class SimInterpGUI:
             self._set_status("正在加载转录模型...")
             logger.log_text("正在加载转录模型... (可能需要一些时间)")
             transcriber = create_transcriber(self.config)
+            fallback_reason = getattr(transcriber, "fallback_reason", "")
+            if fallback_reason:
+                logger.log_text(f"{fallback_reason} 已降级到本地 faster-whisper。")
+                logger.log_provider_health(
+                    ProviderHealth(
+                        name="asr",
+                        status="fallback",
+                        message="已降级到本地 faster-whisper。",
+                        last_error=str(fallback_reason),
+                    )
+                )
             self._set_status("转录模型已加载")
             logger.log_text("转录模型已加载。")
 
@@ -2915,6 +3195,7 @@ class SimInterpGUI:
     def _stop_background(self):
         if self.pipeline:
             self.pipeline.stop()
+            self.session_snapshot = self.pipeline.segment_store.snapshot()
             self.pipeline = None
         self.root.after(0, self._reset_controls_after_stop)
         self._set_status("已停止")

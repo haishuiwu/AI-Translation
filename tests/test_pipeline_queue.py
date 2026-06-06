@@ -83,7 +83,7 @@ class EchoTranslator:
 
 
 class PipelineQueueTests(unittest.TestCase):
-    def test_translation_queue_drops_stale_items(self) -> None:
+    def test_translation_queue_drops_stale_partial_but_keeps_final(self) -> None:
         config = SimpleNamespace(
             enable_translation=True,
             enable_tts=False,
@@ -101,9 +101,15 @@ class PipelineQueueTests(unittest.TestCase):
             translator=object(),  # type: ignore[arg-type]
         )
 
-        pipeline._enqueue_translation("first")
-        pipeline._enqueue_translation("second")
-        pipeline._enqueue_translation("third")
+        pipeline._enqueue_translation(
+            TranscriptItem(text="final one", received_at=1.0, segment_id="seg_1", status="final")
+        )
+        pipeline._enqueue_translation(
+            TranscriptItem(text="partial old", received_at=2.0, segment_id="seg_2", status="partial")
+        )
+        pipeline._enqueue_translation(
+            TranscriptItem(text="final two", received_at=3.0, segment_id="seg_3", status="final")
+        )
 
         assert pipeline.translation_queue is not None
         remaining = []
@@ -113,9 +119,48 @@ class PipelineQueueTests(unittest.TestCase):
             except queue.Empty:
                 break
 
-        self.assertEqual(remaining, ["second", "third"])
+        self.assertEqual([item.text for item in remaining], ["final one", "final two"])
         self.assertEqual(len(logger.queue_messages), 1)
         self.assertEqual(logger.pipeline_metrics[-1].translation_queue, 2)
+
+    def test_translation_queue_drops_new_partial_when_only_finals_are_pending(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            max_translation_queue=2,
+            stop_join_timeout=0.2,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=object(),  # type: ignore[arg-type]
+        )
+
+        pipeline._enqueue_translation(
+            TranscriptItem(text="final one", received_at=1.0, segment_id="seg_1", status="final")
+        )
+        pipeline._enqueue_translation(
+            TranscriptItem(text="final two", received_at=2.0, segment_id="seg_2", status="final")
+        )
+        pipeline._enqueue_translation(
+            TranscriptItem(text="partial late", received_at=3.0, segment_id="seg_3", status="partial")
+        )
+
+        assert pipeline.translation_queue is not None
+        remaining = []
+        while True:
+            try:
+                remaining.append(pipeline.translation_queue.get_nowait())
+            except queue.Empty:
+                break
+
+        self.assertEqual([item.text for item in remaining], ["final one", "final two"])
+        self.assertIn("Dropped a stale partial", logger.queue_messages[-1])
 
     def test_pause_clears_pending_work_and_resume_unsets_pause(self) -> None:
         config = SimpleNamespace(

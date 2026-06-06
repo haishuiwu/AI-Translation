@@ -139,12 +139,37 @@ class TranscriptionProviderTests(unittest.TestCase):
             api_key="dashscope-key",
             base_url="wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
             model="qwen3-asr-flash-realtime",
+            max_reconnect_attempts=5,
         )
 
         self.assertEqual(
             transcriber._build_uri(),
             "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime",
         )
+        self.assertEqual(transcriber.max_reconnect_attempts, 5)
+
+    def test_missing_cloud_provider_can_fallback_to_local_when_enabled(self) -> None:
+        fallback = SimpleNamespace()
+        config = SimpleNamespace(
+            asr_provider="cloud_openai",
+            cloud_asr_api_key=None,
+            cloud_asr_base_url=None,
+            cloud_asr_model="whisper-1",
+            whisper_initial_prompt="",
+            asr_fallback_enabled=True,
+            audio_capture_mode="vad",
+            vad_enabled=True,
+            streaming_asr_enabled=True,
+        )
+
+        with patch(
+            "src.siminterp.transcription.providers._create_local_transcriber",
+            return_value=fallback,
+        ):
+            transcriber = create_transcriber_from_config(config)  # type: ignore[arg-type]
+
+        self.assertIs(transcriber, fallback)
+        self.assertEqual(config.asr_provider, "local_faster_whisper")
 
 
 if __name__ == "__main__":

@@ -80,6 +80,60 @@ class ASRRealtimeConfigTests(unittest.TestCase):
         self.assertEqual(config.partial_update_interval_ms, 500)
         self.assertTrue(config.whisper_internal_vad)
 
+    def test_demo_mode_loads_recommended_realtime_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--demo-mode",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertTrue(config.demo_mode)
+        self.assertEqual(config.asr_provider, "dashscope_realtime")
+        self.assertTrue(config.asr_fallback_enabled)
+        self.assertEqual(config.dashscope_reconnect_attempts, 3)
+        self.assertEqual(config.audio_capture_mode, "vad")
+        self.assertTrue(config.vad_enabled)
+        self.assertTrue(config.streaming_asr_enabled)
+        self.assertFalse(config.whisper_internal_vad)
+        self.assertEqual(config.vad_pre_roll_ms, 500)
+        self.assertEqual(config.vad_end_silence_ms, 900)
+        self.assertEqual(config.min_segment_seconds, 0.8)
+        self.assertEqual(config.max_segment_seconds, 8.0)
+
+    def test_no_asr_fallback_and_reconnect_attempts_are_configurable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--no-asr-fallback",
+                    "--dashscope-reconnect-attempts",
+                    "5",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertFalse(config.asr_fallback_enabled)
+        self.assertEqual(config.dashscope_reconnect_attempts, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

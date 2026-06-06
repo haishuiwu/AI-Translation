@@ -21,7 +21,8 @@ from .config import AppConfig
 from .dictionary import preprocess_text
 from .logging_utils import RichLogger
 from .segments import Segment, SegmentStore
-from .transcription.engines import Transcriber
+from .stability import ASRProviderError, ProviderHealth, friendly_error_message
+from .transcription.engines import Transcriber, create_transcriber
 from .transcription.providers import ASREvent, StreamingCallbacks
 from .translation.openai_translator import OpenAITranslator
 from .tts.speech import TTSEngineProtocol
@@ -95,12 +96,27 @@ class InterpretationPipeline:
         self._rolling_buffer: Optional[RollingAudioBuffer] = None
         self._active_partial_id = ""
         self._partial_lock = threading.Lock()
+        self._fallback_lock = threading.Lock()
         self._last_partial_at = 0.0
         self._streaming_segment_ids: dict[str, str] = {}
+        self._provider_health: dict[str, ProviderHealth] = {}
+        self._audio_worker_started = False
+        self._partial_worker_started = False
+        self._asr_fallback_started = False
 
     def start(self) -> None:
         self._stopping.clear()
         self._paused.clear()
+        self._emit_provider_health(
+            ProviderHealth(
+                name="demo",
+                status="running" if getattr(self.config, "demo_mode", False) else "disabled",
+                message="演示模式已启用，正在使用推荐配置。"
+                if getattr(self.config, "demo_mode", False)
+                else "演示模式未启用。",
+            )
+        )
+        self._emit_provider_health(ProviderHealth(name="translation", status="ready", message="翻译服务待命。"))
         self._start_workers()
 
         if self._use_vad_capture():
@@ -111,6 +127,7 @@ class InterpretationPipeline:
 
     def _start_legacy_capture(self) -> None:
         microphone = sr.Microphone(device_index=self.config.input_device_index)
+        self._emit_provider_health(ProviderHealth(name="mic", status="connecting", message="正在初始化麦克风。"))
         self.recognizer.pause_threshold = self.config.pause_threshold
         with microphone as source:
             self.logger.log_panel(
@@ -126,6 +143,7 @@ class InterpretationPipeline:
             phrase_time_limit=self.config.phrase_time_limit,
         )
         self.logger.log_panel("Start speaking. Press Stop to exit", "ACTION", "green1")
+        self._emit_provider_health(ProviderHealth(name="mic", status="running", message="麦克风采集运行中。"))
 
     def _start_vad_capture(self) -> None:
         if self._use_provider_streaming_asr():
@@ -152,6 +170,7 @@ class InterpretationPipeline:
         )
         self._vad_capture.start()
         self.logger.log_panel("Start speaking. VAD segmentation is active.", "ACTION", "green1")
+        self._emit_provider_health(ProviderHealth(name="mic", status="running", message="VAD 音频采集运行中。"))
 
     def _use_vad_capture(self) -> bool:
         return bool(
@@ -218,6 +237,8 @@ class InterpretationPipeline:
         self._drain_pending_work()
 
         self.logger.log_panel("Stopping listening...", "ACTION", "magenta3")
+        self._emit_provider_health(ProviderHealth(name="mic", status="stopped", message="音频采集已停止。"))
+        self._emit_provider_health(ProviderHealth(name="asr", status="stopped", message="ASR 已停止。"))
         self._shutdown_workers()
         self.logger.save_transcript()
 
@@ -235,13 +256,9 @@ class InterpretationPipeline:
     def _start_workers(self) -> None:
         if self._use_vad_capture():
             if not self._use_provider_streaming_asr():
-                audio_thread = threading.Thread(target=self._audio_worker, daemon=True)
-                audio_thread.start()
-                self.threads.append(audio_thread)
+                self._start_audio_worker_once()
             if self._use_rolling_partial_asr():
-                partial_thread = threading.Thread(target=self._partial_audio_worker, daemon=True)
-                partial_thread.start()
-                self.threads.append(partial_thread)
+                self._start_partial_worker_once()
 
         transcription_thread = threading.Thread(target=self._transcription_worker, daemon=True)
         transcription_thread.start()
@@ -257,12 +274,27 @@ class InterpretationPipeline:
             tts_thread.start()
             self.threads.append(tts_thread)
 
+    def _start_audio_worker_once(self) -> None:
+        if self._audio_worker_started:
+            return
+        audio_thread = threading.Thread(target=self._audio_worker, daemon=True)
+        audio_thread.start()
+        self.threads.append(audio_thread)
+        self._audio_worker_started = True
+
+    def _start_partial_worker_once(self) -> None:
+        if self._partial_worker_started:
+            return
+        partial_thread = threading.Thread(target=self._partial_audio_worker, daemon=True)
+        partial_thread.start()
+        self.threads.append(partial_thread)
+        self._partial_worker_started = True
+
     def _shutdown_workers(self) -> None:
         # Send termination signals
-        if self._use_vad_capture():
-            if not self._use_provider_streaming_asr():
-                self.audio_queue.put(None)
-        if self._use_rolling_partial_asr():
+        if self._audio_worker_started:
+            self.audio_queue.put(None)
+        if self._partial_worker_started:
             self.partial_audio_queue.put(None)
         self.transcription_queue.put(None)
         if self.translation_queue is not None:
@@ -401,6 +433,7 @@ class InterpretationPipeline:
             on_partial=lambda event: self._on_streaming_asr_event(event, "partial"),
             on_final=lambda event: self._on_streaming_asr_event(event, "final"),
             on_error=self._on_streaming_asr_error,
+            on_health=self._on_provider_health,
         )
         start_stream(callbacks)
 
@@ -427,6 +460,7 @@ class InterpretationPipeline:
                 status=status,
             )
         )
+        self._emit_provider_health(ProviderHealth(name="asr", status="running", message="实时 ASR 正常输出。"))
         self._log_pipeline_metrics(PipelineMetrics(stage=f"{status}_asr", asr_ms=event.asr_ms))
 
     def _internal_stream_segment_id(self, external_id: str) -> str:
@@ -439,7 +473,65 @@ class InterpretationPipeline:
         return segment_id
 
     def _on_streaming_asr_error(self, error: Exception) -> None:
-        self.logger.log_panel(f"DashScope ASR error: {error}", "ASR", "yellow")
+        message = getattr(error, "user_message", "") or friendly_error_message(error, context="ASR")
+        self._emit_provider_health(
+            ProviderHealth(name="asr", status="error", message=message, last_error=str(error))
+        )
+        self.logger.log_panel(message, "ASR", "yellow")
+        if getattr(self.config, "asr_fallback_enabled", True) and getattr(error, "recoverable", True):
+            threading.Thread(target=self._fallback_to_local_asr, args=(error,), daemon=True).start()
+
+    def _fallback_to_local_asr(self, error: Exception) -> None:
+        with self._fallback_lock:
+            if self._asr_fallback_started or self._stopping.is_set():
+                return
+            self._asr_fallback_started = True
+
+        self._emit_provider_health(
+            ProviderHealth(
+                name="asr",
+                status="fallback",
+                message="云端 ASR 不可用，正在降级到本地 faster-whisper。",
+                last_error=str(error),
+            )
+        )
+        try:
+            if self._vad_capture is not None:
+                self._vad_capture.stop(timeout=self.config.stop_join_timeout)
+                self._vad_capture = None
+            stop_stream = getattr(self.transcriber, "stop_stream", None)
+            if callable(stop_stream):
+                stop_stream()
+            if self._rolling_buffer is not None:
+                self._rolling_buffer.clear()
+            self._clear_active_partial()
+            self._streaming_segment_ids.clear()
+            self._drain_queue(self.partial_audio_queue)
+            self._drain_queue(self.audio_queue)
+
+            self.config.asr_provider = "local_faster_whisper"
+            self.config.audio_capture_mode = "vad"
+            self.config.vad_enabled = True
+            self.config.streaming_asr_enabled = True
+            self.config.whisper_internal_vad = False
+            self.transcriber = create_transcriber(self.config)
+            self._start_audio_worker_once()
+            if self._use_rolling_partial_asr():
+                self._start_partial_worker_once()
+            if not self._stopping.is_set():
+                self._start_vad_capture()
+            self._emit_provider_health(
+                ProviderHealth(name="asr", status="running", message="已降级到本地 faster-whisper。")
+            )
+        except Exception as fallback_error:  # pragma: no cover - runtime fallback safety
+            message = friendly_error_message(fallback_error, context="ASR")
+            self._emit_provider_health(
+                ProviderHealth(name="asr", status="error", message=message, last_error=str(fallback_error))
+            )
+            self.logger.log_panel(message, "ASR", "yellow")
+
+    def _on_provider_health(self, health: ProviderHealth) -> None:
+        self._emit_provider_health(health)
 
     def _audio_worker(self) -> None:
         while True:
@@ -460,7 +552,11 @@ class InterpretationPipeline:
                 else:
                     self._transcribe_audio_file(item)
             except Exception as error:  # pragma: no cover - runtime safety
-                self.logger.log_exception(error)
+                message = friendly_error_message(error, context="ASR")
+                self._emit_provider_health(
+                    ProviderHealth(name="asr", status="error", message=message, last_error=str(error))
+                )
+                self.logger.log_panel(message, "ASR", "yellow")
             finally:
                 if isinstance(item, AudioWorkItem):
                     item.path.unlink(missing_ok=True)
@@ -486,7 +582,11 @@ class InterpretationPipeline:
                     received_at=item.received_at,
                 )
             except Exception as error:  # pragma: no cover - runtime safety
-                self.logger.log_exception(error)
+                message = friendly_error_message(error, context="ASR")
+                self._emit_provider_health(
+                    ProviderHealth(name="asr", status="error", message=message, last_error=str(error))
+                )
+                self.logger.log_panel(message, "ASR", "yellow")
             finally:
                 item.path.unlink(missing_ok=True)
                 self.partial_audio_queue.task_done()
@@ -509,6 +609,7 @@ class InterpretationPipeline:
         if cleaned and not self._stopping.is_set() and not self._paused.is_set():
             if status == "partial" and not self._accepts_partial(segment_id):
                 return
+            self._emit_provider_health(ProviderHealth(name="asr", status="running", message="ASR 识别正常。"))
             self.transcription_queue.put(
                 TranscriptItem(
                     text=cleaned,
@@ -548,28 +649,26 @@ class InterpretationPipeline:
 
     def _enqueue_translation(self, item: Union[str, TranscriptItem]) -> None:
         assert self.translation_queue is not None
-        if isinstance(item, TranscriptItem) and item.status == "partial":
-            self._drop_pending_partials()
-        dropped = 0
-        while self.translation_queue.qsize() >= self.config.max_translation_queue:
-            try:
-                self.translation_queue.get_nowait()
-            except queue.Empty:
-                break
-            else:
-                dropped += 1
-                try:
-                    self.translation_queue.task_done()
-                except ValueError:
-                    pass
+        is_partial = isinstance(item, TranscriptItem) and item.status == "partial"
+        dropped = self._drop_pending_partials()
+        if self.translation_queue.qsize() >= self.config.max_translation_queue:
+            if is_partial:
+                self._log_queue_status(
+                    "Dropped a stale partial transcript because final translation work is backed up."
+                )
+                self._log_pipeline_metrics(PipelineMetrics(stage="queue"))
+                return
+            self._log_queue_status(
+                "Translation queue is full; keeping final transcript and allowing a temporary backlog."
+            )
         if dropped:
             self._log_queue_status(
-                f"Dropped {dropped} stale transcript chunk(s); translation queue size={self.translation_queue.qsize()}."
+                f"Dropped {dropped} stale partial transcript chunk(s); translation queue size={self.translation_queue.qsize()}."
             )
         self.translation_queue.put(item)
         self._log_pipeline_metrics(PipelineMetrics(stage="queue"))
 
-    def _drop_pending_partials(self) -> None:
+    def _drop_pending_partials(self) -> int:
         assert self.translation_queue is not None
         kept: list[Union[str, TranscriptItem]] = []
         dropped = 0
@@ -588,8 +687,7 @@ class InterpretationPipeline:
                 pass
         for item in kept:
             self.translation_queue.put(item)
-        if dropped:
-            self._log_queue_status(f"Dropped {dropped} stale partial transcript chunk(s).")
+        return dropped
 
     def _log_queue_status(self, message: str) -> None:
         log_queue_status = getattr(self.logger, "log_queue_status", None)
@@ -620,6 +718,9 @@ class InterpretationPipeline:
                     target_language=self.config.translation_language,
                     previous_chunks=self.previous_chunks,
                     topic=self.config.topic,
+                )
+                self._emit_provider_health(
+                    ProviderHealth(name="translation", status="running", message="翻译接口正常。")
                 )
                 translation_ms = (time.monotonic() - translation_started_at) * 1000.0
                 if self._stopping.is_set() or self._paused.is_set():
@@ -664,14 +765,32 @@ class InterpretationPipeline:
                 if self.tts_queue is not None:
                     self.tts_queue.put(translated)
             except Exception as error:  # pragma: no cover - runtime safety
-                self.logger.log_exception(error)
+                message = friendly_error_message(error, context="翻译")
+                self._emit_provider_health(
+                    ProviderHealth(name="translation", status="error", message=message, last_error=str(error))
+                )
+                self.logger.log_panel(message, "ERROR", "red")
             finally:
                 self.translation_queue.task_done()
+
+    def _emit_provider_health(self, health: ProviderHealth) -> None:
+        self._provider_health[health.name] = health
+        log_provider_health = getattr(self.logger, "log_provider_health", None)
+        if callable(log_provider_health):
+            log_provider_health(health)
+        self._log_pipeline_metrics(PipelineMetrics(stage="health"))
 
     def _log_pipeline_metrics(self, metrics: PipelineMetrics) -> None:
         metrics.audio_queue = self.audio_queue.qsize()
         metrics.transcription_queue = self.transcription_queue.qsize()
         metrics.translation_queue = self.translation_queue.qsize() if self.translation_queue else 0
+        metrics.asr_status = self._provider_health.get("asr", ProviderHealth("asr", "waiting")).message
+        metrics.translation_status = self._provider_health.get(
+            "translation",
+            ProviderHealth("translation", "waiting"),
+        ).message
+        metrics.mic_status = self._provider_health.get("mic", ProviderHealth("mic", "waiting")).message
+        metrics.demo_status = self._provider_health.get("demo", ProviderHealth("demo", "disabled")).message
         log_pipeline_metrics = getattr(self.logger, "log_pipeline_metrics", None)
         if callable(log_pipeline_metrics):
             log_pipeline_metrics(metrics)
@@ -739,7 +858,7 @@ class InterpretationPipeline:
                 topic=self.config.topic,
             )
         except Exception as error:  # pragma: no cover - external model resilience
-            self.logger.log_panel(f"Correction skipped: {error}", "CORRECTION", "yellow")
+            self.logger.log_panel(f"修正跳过：{friendly_error_message(error)}", "CORRECTION", "yellow")
             return
         for segment in changed:
             self._log_revision(segment)
@@ -756,7 +875,7 @@ class InterpretationPipeline:
                 topic=self.config.topic,
             )
         except Exception as error:  # pragma: no cover - external model resilience
-            self.logger.log_panel(f"ASR correction skipped: {error}", "ASR", "yellow")
+            self.logger.log_panel(f"识别纠错跳过：{friendly_error_message(error)}", "ASR", "yellow")
             return
 
         for segment in changed:
@@ -778,7 +897,7 @@ class InterpretationPipeline:
                 self._log_revision(segment)
             except Exception as error:  # pragma: no cover - external model resilience
                 self.logger.log_panel(
-                    f"ASR retranslation skipped for {segment.segment_id}: {error}",
+                    f"识别纠错重译跳过 {segment.segment_id}：{friendly_error_message(error)}",
                     "ASR",
                     "yellow",
                 )

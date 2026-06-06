@@ -33,6 +33,40 @@ class Segment:
         return self.revision_history[-1]
 
 
+@dataclass(frozen=True, slots=True)
+class RevisionSnapshot:
+    segment_id: str
+    revision_type: str
+    previous_source_text: str
+    revised_source_text: str
+    previous_translated_text: str
+    revised_translated_text: str
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentSnapshot:
+    segment_id: str
+    source_text: str
+    translated_text: str
+    status: str
+    revision_count: int
+    created_at: datetime
+    updated_at: datetime
+    revision_history: tuple[RevisionSnapshot, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSnapshot:
+    segments: tuple[SegmentSnapshot, ...]
+    created_at: datetime
+    exported_at: datetime = field(default_factory=datetime.now)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.segments
+
+
 class SegmentStore:
     """Store transcript/translation segments and support bounded revisions."""
 
@@ -83,6 +117,40 @@ class SegmentStore:
 
     def entries(self) -> List[Segment]:
         return list(self._segments)
+
+    def snapshot(self, *, include_partial: bool = False) -> SessionSnapshot:
+        segments: list[SegmentSnapshot] = []
+        for segment in self._segments:
+            if not include_partial and segment.status == "partial":
+                continue
+            if not segment.source_text and not segment.translated_text:
+                continue
+            revisions = tuple(
+                RevisionSnapshot(
+                    segment_id=revision.segment_id,
+                    revision_type=revision.revision_type,
+                    previous_source_text=revision.previous_source_text,
+                    revised_source_text=revision.revised_source_text,
+                    previous_translated_text=revision.previous_translated_text,
+                    revised_translated_text=revision.revised_translated_text,
+                    created_at=revision.created_at,
+                )
+                for revision in segment.revision_history
+            )
+            segments.append(
+                SegmentSnapshot(
+                    segment_id=segment.segment_id,
+                    source_text=segment.source_text,
+                    translated_text=segment.translated_text,
+                    status=segment.status,
+                    revision_count=segment.revision_count,
+                    created_at=segment.created_at,
+                    updated_at=segment.updated_at,
+                    revision_history=revisions,
+                )
+            )
+        created_at = segments[0].created_at if segments else datetime.now()
+        return SessionSnapshot(segments=tuple(segments), created_at=created_at)
 
     def mutable_recent(self, window: int) -> List[Segment]:
         window = max(1, int(window))

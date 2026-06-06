@@ -48,6 +48,9 @@ class AppConfig:
     dashscope_asr_api_key: Optional[str]
     dashscope_asr_base_url: str
     dashscope_asr_model: str
+    asr_fallback_enabled: bool
+    dashscope_reconnect_attempts: int
+    demo_mode: bool
     transcriber: str
     whisper_model: str
     whisper_threads: Optional[int]
@@ -116,9 +119,12 @@ def build_config(args) -> AppConfig:
     if whisper_threads is not None and whisper_threads <= 0:
         raise ValueError("--whisper-threads must be a positive integer if provided")
 
+    demo_mode = bool(getattr(args, "demo_mode", False))
     scenario_preset = normalize_scenario_preset(
         getattr(args, "scenario_preset", None) or os.getenv("SCENARIO_PRESET")
     )
+    if demo_mode and not getattr(args, "scenario_preset", None) and not os.getenv("SCENARIO_PRESET"):
+        scenario_preset = "technical"
     scenario = scenario_values(scenario_preset)
     asr_quality_preset = normalize_asr_preset(
         getattr(args, "asr_quality_preset", None)
@@ -133,16 +139,22 @@ def build_config(args) -> AppConfig:
     whisper_temperature = max(0.0, float(getattr(args, "whisper_temperature", 0.0)))
     whisper_prompt_max_chars = max(0, int(getattr(args, "whisper_prompt_max_chars", 600)))
     audio_capture_mode = getattr(args, "audio_capture_mode", "legacy")
+    if demo_mode and audio_capture_mode == "legacy":
+        audio_capture_mode = "vad"
     vad_enabled = bool(getattr(args, "vad_enabled", False) or audio_capture_mode == "vad")
     if vad_enabled:
         audio_capture_mode = "vad"
     vad_aggressiveness = max(0, min(3, int(_value_or_default(getattr(args, "vad_aggressiveness", None), 2))))
-    vad_pre_roll_ms = max(0, int(_value_or_default(getattr(args, "vad_pre_roll_ms", None), scenario.vad_pre_roll_ms)))
-    vad_end_silence_ms = max(100, int(_value_or_default(getattr(args, "vad_end_silence_ms", None), scenario.vad_end_silence_ms)))
-    min_segment_seconds = max(0.1, float(_value_or_default(getattr(args, "min_segment_seconds", None), scenario.min_segment_seconds)))
+    demo_vad_pre_roll_ms = 500 if demo_mode else scenario.vad_pre_roll_ms
+    demo_vad_end_silence_ms = 900 if demo_mode else scenario.vad_end_silence_ms
+    demo_min_segment_seconds = 0.8 if demo_mode else scenario.min_segment_seconds
+    demo_max_segment_seconds = 8.0 if demo_mode else scenario.max_segment_seconds
+    vad_pre_roll_ms = max(0, int(_value_or_default(getattr(args, "vad_pre_roll_ms", None), demo_vad_pre_roll_ms)))
+    vad_end_silence_ms = max(100, int(_value_or_default(getattr(args, "vad_end_silence_ms", None), demo_vad_end_silence_ms)))
+    min_segment_seconds = max(0.1, float(_value_or_default(getattr(args, "min_segment_seconds", None), demo_min_segment_seconds)))
     max_segment_seconds = max(
         min_segment_seconds,
-        float(_value_or_default(getattr(args, "max_segment_seconds", None), scenario.max_segment_seconds)),
+        float(_value_or_default(getattr(args, "max_segment_seconds", None), demo_max_segment_seconds)),
     )
     whisper_internal_vad_arg = getattr(args, "whisper_internal_vad", None)
     if whisper_internal_vad_arg is None:
@@ -186,6 +198,13 @@ def build_config(args) -> AppConfig:
         getattr(args, "asr_provider", None)
         or os.getenv("ASR_PROVIDER")
         or "local_faster_whisper"
+    )
+    if demo_mode and not getattr(args, "asr_provider", None) and not os.getenv("ASR_PROVIDER"):
+        asr_provider = "dashscope_realtime"
+    asr_fallback_enabled = bool(getattr(args, "asr_fallback_enabled", True))
+    dashscope_reconnect_attempts = max(
+        0,
+        int(getattr(args, "dashscope_reconnect_attempts", None) or os.getenv("DASHSCOPE_RECONNECT_ATTEMPTS") or 3),
     )
     cloud_asr_api_key = getattr(args, "cloud_asr_api_key", None) or os.getenv("CLOUD_ASR_API_KEY")
     cloud_asr_base_url = (
@@ -250,6 +269,9 @@ def build_config(args) -> AppConfig:
         dashscope_asr_api_key=dashscope_asr_api_key,
         dashscope_asr_base_url=dashscope_asr_base_url,
         dashscope_asr_model=dashscope_asr_model,
+        asr_fallback_enabled=asr_fallback_enabled,
+        dashscope_reconnect_attempts=dashscope_reconnect_attempts,
+        demo_mode=demo_mode,
         transcriber=getattr(args, "transcriber", "faster-whisper"),
         whisper_model=whisper_model,
         whisper_threads=whisper_threads,

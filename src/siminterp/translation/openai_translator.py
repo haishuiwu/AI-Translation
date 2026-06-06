@@ -48,6 +48,17 @@ class OpenAITranslator:
             return self._request_revisions_with_responses(user_prompt)
         return self._request_revisions_with_chat_completions(user_prompt)
 
+    def generate_session_recap(
+        self,
+        snapshot: Any,
+        target_language: str,
+        topic: str,
+    ) -> str:
+        user_prompt = self._build_session_recap_prompt(snapshot, target_language, topic)
+        if self.model in RESPONSES_ONLY_MODELS:
+            return self._generate_recap_with_responses(user_prompt)
+        return self._generate_recap_with_chat_completions(user_prompt)
+
     def _build_prompt(
         self, sentence: str, target_language: str, previous_chunks: Sequence[str], topic: str
     ) -> str:
@@ -145,6 +156,33 @@ class OpenAITranslator:
             terminology=terminology_rules,
         )
 
+    def _build_session_recap_prompt(self, snapshot: Any, target_language: str, topic: str) -> str:
+        topic_line = topic or "General live interpretation session"
+        rows = []
+        for segment in getattr(snapshot, "segments", ()):
+            if getattr(segment, "status", "") == "partial":
+                continue
+            rows.append(
+                {
+                    "segment_id": getattr(segment, "segment_id", ""),
+                    "source_text": getattr(segment, "source_text", ""),
+                    "translated_text": getattr(segment, "translated_text", ""),
+                    "status": getattr(segment, "status", ""),
+                }
+            )
+        return (
+            "Create a concise post-session recap in {language} from the live interpretation records below. "
+            "Use the current session only. Include these sections with clear headings: "
+            "会议/课程摘要, 关键知识点, 专有名词列表, 待办事项, 重要时间点. "
+            "If a section has no clear evidence, write 无. Do not invent details.\n\n"
+            "Topic: {topic}\n"
+            "Session Segments: {segments}"
+        ).format(
+            language=target_language,
+            topic=topic_line,
+            segments=json.dumps(rows, ensure_ascii=False),
+        )
+
     def _translation_system_prompt(self) -> str:
         scenario = scenario_values(self.scenario_preset)
         return (
@@ -161,6 +199,14 @@ class OpenAITranslator:
             f"Scenario: {scenario.label}. {scenario.translation_style} "
             "Follow terminology rules exactly. "
             "You must return only valid JSON arrays matching the requested schema."
+        )
+
+    def _recap_system_prompt(self) -> str:
+        scenario = scenario_values(self.scenario_preset)
+        return (
+            "You summarize completed live interpretation sessions for study, meeting, and course review. "
+            f"Scenario: {scenario.label}. "
+            "Be faithful to the provided session records and do not add unsupported facts."
         )
 
     def _translate_with_chat_completions(self, user_prompt: str) -> str:
@@ -185,6 +231,20 @@ class OpenAITranslator:
                 {
                     "role": "system",
                     "content": self._revision_system_prompt(),
+                },
+                {"role": "user", "content": user_prompt},
+            ],
+        )
+        return response.choices[0].message.content.strip()
+
+    def _generate_recap_with_chat_completions(self, user_prompt: str) -> str:
+        response = self.client.chat.completions.create(
+            model=self.model,
+            temperature=0.0,
+            messages=[
+                {
+                    "role": "system",
+                    "content": self._recap_system_prompt(),
                 },
                 {"role": "user", "content": user_prompt},
             ],
@@ -227,6 +287,32 @@ class OpenAITranslator:
                         {
                             "type": "input_text",
                             "text": self._revision_system_prompt(),
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": user_prompt,
+                        }
+                    ],
+                },
+            ],
+        )
+        return self._extract_response_text(response)
+
+    def _generate_recap_with_responses(self, user_prompt: str) -> str:
+        response = self.client.responses.create(
+            model=self.model,
+            input=[
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": self._recap_system_prompt(),
                         }
                     ],
                 },

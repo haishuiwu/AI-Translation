@@ -14,6 +14,7 @@ from typing import Any, Callable, Optional, Protocol
 from openai import OpenAI
 
 from ..config import AppConfig
+from ..stability import ASRProviderError, ProviderHealth, friendly_error_message
 from .engines import FasterWhisperTranscriber, Transcriber, WhisperCppTranscriber
 
 
@@ -31,6 +32,7 @@ class StreamingCallbacks:
     on_partial: Callable[[ASREvent], None]
     on_final: Callable[[ASREvent], None]
     on_error: Callable[[Exception], None]
+    on_health: Optional[Callable[[ProviderHealth], None]] = None
 
 
 class StreamingTranscriber(Protocol):
@@ -75,6 +77,31 @@ class CloudOpenAITranscriber:
         return _extract_transcription_text(response)
 
 
+class FallbackTranscriber:
+    def __init__(
+        self,
+        primary: Transcriber,
+        fallback_factory: Callable[[Exception], Transcriber],
+        *,
+        provider_name: str,
+    ) -> None:
+        self.primary = primary
+        self.fallback_factory = fallback_factory
+        self.provider_name = provider_name
+        self._fallback: Optional[Transcriber] = None
+        self.last_fallback_error: Optional[Exception] = None
+
+    def transcribe_file(self, audio_path: Path, language: str) -> str:
+        if self._fallback is not None:
+            return self._fallback.transcribe_file(audio_path, language)
+        try:
+            return self.primary.transcribe_file(audio_path, language)
+        except Exception as error:
+            self.last_fallback_error = error
+            self._fallback = self.fallback_factory(error)
+            return self._fallback.transcribe_file(audio_path, language)
+
+
 class DashScopeRealtimeTranscriber:
     def __init__(
         self,
@@ -85,6 +112,8 @@ class DashScopeRealtimeTranscriber:
         language: str = "en",
         sample_rate: int = 16000,
         silence_duration_ms: int = 900,
+        max_reconnect_attempts: int = 3,
+        reconnect_base_delay: float = 0.8,
     ) -> None:
         api_key = (api_key or "").strip()
         if not api_key:
@@ -97,6 +126,8 @@ class DashScopeRealtimeTranscriber:
         self.language = (language or "").strip()
         self.sample_rate = int(sample_rate)
         self.silence_duration_ms = max(100, int(silence_duration_ms))
+        self.max_reconnect_attempts = max(0, int(max_reconnect_attempts))
+        self.reconnect_base_delay = max(0.2, float(reconnect_base_delay))
         self._callbacks: Optional[StreamingCallbacks] = None
         self._frames: "queue.Queue[bytes | None]" = queue.Queue(maxsize=200)
         self._thread: Optional[threading.Thread] = None
@@ -142,16 +173,65 @@ class DashScopeRealtimeTranscriber:
 
     def _run_thread(self) -> None:
         try:
-            asyncio.run(self._run())
+            asyncio.run(self._run_with_reconnect())
         except Exception as error:  # pragma: no cover - runtime network resilience
             self._emit_error(error)
 
-    async def _run(self) -> None:
+    async def _run_with_reconnect(self) -> None:
+        attempts = 0
+        while not self._stop_event.is_set():
+            try:
+                self._emit_health("connecting", "正在连接 DashScope 实时 ASR。", attempts)
+                await self._run_once()
+                if not self._stop_event.is_set():
+                    raise ASRProviderError(
+                        "DashScope realtime ASR connection closed unexpectedly.",
+                        provider="DashScope ASR",
+                        code="stream_closed",
+                        recoverable=True,
+                    )
+                return
+            except Exception as error:
+                if self._stop_event.is_set():
+                    return
+                attempts += 1
+                if attempts > self.max_reconnect_attempts:
+                    if isinstance(error, ASRProviderError):
+                        final_error = error
+                    else:
+                        final_error = ASRProviderError(
+                            str(error),
+                            provider="DashScope ASR",
+                            code="stream_error",
+                            recoverable=True,
+                        )
+                    self._emit_health(
+                        "error",
+                        final_error.user_message,
+                        attempts,
+                        last_error=str(error),
+                    )
+                    self._emit_error(final_error)
+                    return
+                delay = min(8.0, self.reconnect_base_delay * attempts)
+                self._emit_health(
+                    "reconnecting",
+                    f"DashScope 实时 ASR 断开，正在第 {attempts} 次重连。",
+                    attempts,
+                    last_error=str(error),
+                )
+                await asyncio.sleep(delay)
+
+    async def _run_once(self) -> None:
         try:
             import websockets
         except ImportError as error:  # pragma: no cover - environment guard
-            self._emit_error(error)
-            return
+            raise ASRProviderError(
+                str(error),
+                provider="DashScope ASR",
+                code="missing_dependency",
+                recoverable=False,
+            ) from error
 
         uri = self._build_uri()
         headers = {
@@ -168,6 +248,7 @@ class DashScopeRealtimeTranscriber:
                 max_size=8 * 1024 * 1024,
             ) as websocket:
                 await self._send_session_update(websocket)
+                self._emit_health("connected", "DashScope 实时 ASR 已连接。")
                 receiver = asyncio.create_task(self._receive_events(websocket))
                 sender = asyncio.create_task(self._send_audio(websocket))
                 done, pending = await asyncio.wait(
@@ -179,7 +260,7 @@ class DashScopeRealtimeTranscriber:
                 for task in done:
                     error = task.exception()
                     if error:
-                        self._emit_error(error)
+                        raise error
         except TypeError:
             async with websockets.connect(
                 uri,
@@ -189,6 +270,7 @@ class DashScopeRealtimeTranscriber:
                 max_size=8 * 1024 * 1024,
             ) as websocket:
                 await self._send_session_update(websocket)
+                self._emit_health("connected", "DashScope 实时 ASR 已连接。")
                 receiver = asyncio.create_task(self._receive_events(websocket))
                 sender = asyncio.create_task(self._send_audio(websocket))
                 done, pending = await asyncio.wait(
@@ -200,7 +282,7 @@ class DashScopeRealtimeTranscriber:
                 for task in done:
                     error = task.exception()
                     if error:
-                        self._emit_error(error)
+                        raise error
 
     def _build_uri(self) -> str:
         separator = "&" if "?" in self.base_url else "?"
@@ -258,8 +340,12 @@ class DashScopeRealtimeTranscriber:
                 continue
             event_type = str(event.get("type", ""))
             if event_type == "error":
-                self._emit_error(RuntimeError(str(event.get("error", event))))
-                continue
+                raise ASRProviderError(
+                    str(event.get("error", event)),
+                    provider="DashScope ASR",
+                    code="provider_error",
+                    recoverable=True,
+                )
             item_id = str(event.get("item_id") or event.get("id") or event.get("event_id") or "").strip()
             if event_type.endswith("speech_started"):
                 if item_id:
@@ -311,6 +397,26 @@ class DashScopeRealtimeTranscriber:
         if self._callbacks is not None:
             self._callbacks.on_error(error)
 
+    def _emit_health(
+        self,
+        status: str,
+        message: str,
+        reconnect_attempts: int = 0,
+        *,
+        last_error: str = "",
+    ) -> None:
+        if self._callbacks is None or self._callbacks.on_health is None:
+            return
+        self._callbacks.on_health(
+            ProviderHealth(
+                name="asr",
+                status=status,
+                message=message,
+                last_error=last_error,
+                reconnect_attempts=reconnect_attempts,
+            )
+        )
+
     def _event_id(self, prefix: str = "event") -> str:
         return f"{prefix}_{uuid.uuid4().hex}"
 
@@ -318,24 +424,63 @@ class DashScopeRealtimeTranscriber:
 def create_transcriber_from_config(config: AppConfig) -> Transcriber:
     provider = getattr(config, "asr_provider", "local_faster_whisper")
     if provider == "cloud_openai":
-        return CloudOpenAITranscriber(
-            api_key=getattr(config, "cloud_asr_api_key", "") or "",
-            base_url=getattr(config, "cloud_asr_base_url", None),
-            model=getattr(config, "cloud_asr_model", "whisper-1"),
-            initial_prompt=getattr(config, "whisper_initial_prompt", ""),
-        )
+        try:
+            primary = CloudOpenAITranscriber(
+                api_key=getattr(config, "cloud_asr_api_key", "") or "",
+                base_url=getattr(config, "cloud_asr_base_url", None),
+                model=getattr(config, "cloud_asr_model", "whisper-1"),
+                initial_prompt=getattr(config, "whisper_initial_prompt", ""),
+            )
+        except Exception as error:
+            if bool(getattr(config, "asr_fallback_enabled", False)):
+                return _fallback_to_local_transcriber(config, error)
+            raise
+        if bool(getattr(config, "asr_fallback_enabled", False)):
+            return FallbackTranscriber(
+                primary,
+                lambda error: _fallback_to_local_transcriber(config, error),
+                provider_name="cloud_openai",
+            )
+        return primary
     if provider == "dashscope_realtime":
-        return DashScopeRealtimeTranscriber(
-            api_key=getattr(config, "dashscope_asr_api_key", None) or "",
-            base_url=getattr(config, "dashscope_asr_base_url", "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"),
-            model=getattr(config, "dashscope_asr_model", "qwen3-asr-flash-realtime"),
-            language=getattr(config, "input_language", "en"),
-            silence_duration_ms=getattr(config, "vad_end_silence_ms", 900),
-        )
+        try:
+            return DashScopeRealtimeTranscriber(
+                api_key=getattr(config, "dashscope_asr_api_key", None) or "",
+                base_url=getattr(config, "dashscope_asr_base_url", "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"),
+                model=getattr(config, "dashscope_asr_model", "qwen3-asr-flash-realtime"),
+                language=getattr(config, "input_language", "en"),
+                silence_duration_ms=getattr(config, "vad_end_silence_ms", 900),
+                max_reconnect_attempts=getattr(config, "dashscope_reconnect_attempts", 3),
+            )
+        except Exception as error:
+            if bool(getattr(config, "asr_fallback_enabled", False)):
+                return _fallback_to_local_transcriber(config, error)
+            raise
 
     if provider != "local_faster_whisper":
         raise ValueError(f"Unsupported ASR provider: {provider}")
 
+    return _create_local_transcriber(config)
+
+
+def _fallback_to_local_transcriber(config: AppConfig, error: Exception) -> Transcriber:
+    try:
+        config.asr_provider = "local_faster_whisper"
+        config.audio_capture_mode = "vad"
+        config.vad_enabled = True
+        config.streaming_asr_enabled = True
+    except Exception:
+        pass
+    transcriber = _create_local_transcriber(config)
+    setattr(
+        transcriber,
+        "fallback_reason",
+        friendly_error_message(error, context="ASR"),
+    )
+    return transcriber
+
+
+def _create_local_transcriber(config: AppConfig) -> Transcriber:
     if config.transcriber == "whispercpp":
         return WhisperCppTranscriber(config.whisper_model, config.whisper_threads)
     return FasterWhisperTranscriber(

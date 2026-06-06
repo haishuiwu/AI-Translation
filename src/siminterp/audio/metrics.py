@@ -43,6 +43,10 @@ class PipelineMetrics:
     translation_ms: Optional[float] = None
     total_ms: Optional[float] = None
     message: str = ""
+    asr_status: str = ""
+    translation_status: str = ""
+    mic_status: str = ""
+    demo_status: str = ""
 
 
 def pcm16_rms(frame: bytes) -> float:

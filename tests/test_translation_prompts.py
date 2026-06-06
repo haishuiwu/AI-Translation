@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from src.siminterp.dictionary import TranslationTerminology
+from src.siminterp.segments import SegmentStore
 from src.siminterp.translation.openai_translator import OpenAITranslator
 
 
@@ -63,6 +64,25 @@ class TranslationPromptTests(unittest.TestCase):
 
         self.assertIn("Expected Terminology", prompt)
         self.assertIn("Preserve: Docker Compose", prompt)
+
+    def test_session_recap_prompt_requests_v14_recap_sections(self) -> None:
+        translator = OpenAITranslator(
+            client=object(),  # type: ignore[arg-type]
+            model="qwen-plus",
+            scenario_preset="course",
+        )
+        store = SegmentStore()
+        store.add("Kubernetes schedules containers.", "Kubernetes 会调度容器。")
+
+        prompt = translator._build_session_recap_prompt(store.snapshot(), "zh", "cloud native course")
+
+        self.assertIn("会议/课程摘要", prompt)
+        self.assertIn("关键知识点", prompt)
+        self.assertIn("专有名词列表", prompt)
+        self.assertIn("待办事项", prompt)
+        self.assertIn("重要时间点", prompt)
+        self.assertIn("Kubernetes 会调度容器。", prompt)
+        self.assertIn("cloud native course", prompt)
 
 
 if __name__ == "__main__":

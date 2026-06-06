@@ -31,6 +31,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Launch the graphical user interface.",
     )
     parser.add_argument(
+        "--demo-mode",
+        action="store_true",
+        help="Load the recommended demo configuration and show demo health status.",
+    )
+    parser.add_argument(
         "--input-device",
         type=int,
         help="Index of the microphone to use. Defaults to the system default device.",
@@ -245,6 +250,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--no-asr-fallback",
+        action="store_false",
+        dest="asr_fallback_enabled",
+        default=True,
+        help="Disable automatic fallback from cloud ASR providers to local faster-whisper.",
+    )
+    parser.add_argument(
         "--asr-quality-preset",
         choices=ASR_QUALITY_PRESETS,
         default=None,
@@ -273,6 +285,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dashscope-asr-model",
         help="Model name for DashScope realtime ASR. Can be set via DASHSCOPE_ASR_MODEL.",
+    )
+    parser.add_argument(
+        "--dashscope-reconnect-attempts",
+        type=int,
+        default=None,
+        help="Maximum reconnect attempts for DashScope realtime ASR before falling back or reporting an error.",
     )
     parser.add_argument(
         "--whisper-model",
