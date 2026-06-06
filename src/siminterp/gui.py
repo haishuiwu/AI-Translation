@@ -2,6 +2,7 @@ import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox
 import threading
 import os
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -9,8 +10,8 @@ from openai import OpenAI
 from dotenv import load_dotenv
 
 from .config import AppConfig
-from .audio.devices import enumerate_devices
-from .audio.metrics import AudioMetrics, PipelineMetrics
+from .audio.devices import AudioDevice, classify_input_source, enumerate_devices, source_type_label
+from .audio.metrics import AudioMetrics, PipelineMetrics, build_audio_metrics, pcm16_rms, rms_to_dbfs
 from .asr_presets import ASR_QUALITY_PRESETS, preset_values
 from .pipeline import InterpretationPipeline
 from .logging_utils import RichLogger
@@ -155,6 +156,11 @@ class SimInterpGUI:
         self.is_paused = False
         self.status_var = tk.StringVar(value="就绪")
         self.audio_level_var = tk.StringVar(value="音量：等待输入")
+        self.audio_quality_var = tk.StringVar(value="质量：等待输入")
+        self.audio_noise_var = tk.StringVar(value="噪声：等待采样")
+        self.audio_recommendation_var = tk.StringVar(value="建议：让音量保持在 -45 到 -12 dBFS")
+        self.audio_meter_var = tk.DoubleVar(value=0.0)
+        self.input_device_state_var = tk.StringVar(value="设备：等待选择")
         self.speech_state_var = tk.StringVar(value="人声：等待检测")
         self.segment_state_var = tk.StringVar(value="片段：0.0s")
         self.latency_state_var = tk.StringVar(value="耗时：等待数据")
@@ -171,6 +177,8 @@ class SimInterpGUI:
         )
         
         self.input_devices, _ = enumerate_devices()
+        self.input_device_state_var.set(self._device_status_text())
+        self._is_testing_microphone = False
         self._configure_styles()
 
         header = tk.Frame(self.root, bg="#f8fafc", height=74, bd=0, highlightthickness=1, highlightbackground="#e5e7eb")
@@ -395,7 +403,7 @@ class SimInterpGUI:
         self.revision_area.tag_configure("revision_after", foreground="#14532d")
         self.revision_area.insert(tk.END, "自动修正记录将显示在这里...", "placeholder")
 
-        bottom = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0", height=86)
+        bottom = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0", height=118)
         bottom.grid(row=1, column=0, sticky="ew")
         bottom.grid_columnconfigure(2, weight=1)
         bottom.grid_propagate(False)
@@ -418,23 +426,35 @@ class SimInterpGUI:
 
         tk.Label(
             bottom,
-            text="设备已连接" if self.input_devices else "未检测到输入设备",
+            textvariable=self.input_device_state_var,
             bg="#f1f5f9",
             fg="#475569",
             font=("", 9, "bold"),
             padx=14,
             pady=7,
+            wraplength=220,
+            justify="left",
         ).grid(row=0, column=1, pady=18, sticky="w")
 
         metrics = tk.Frame(bottom, bg="#ffffff")
-        metrics.grid(row=0, column=2, sticky="ew", padx=(12, 12), pady=11)
+        metrics.grid(row=0, column=2, sticky="ew", padx=(12, 12), pady=8)
         metrics.grid_columnconfigure(0, weight=1)
         metrics.grid_columnconfigure(1, weight=1)
+        self.audio_level_bar = ttk.Progressbar(
+            metrics,
+            variable=self.audio_meter_var,
+            maximum=100,
+            mode="determinate",
+        )
+        self.audio_level_bar.grid(row=0, column=0, columnspan=2, sticky="ew", padx=(0, 10), pady=(0, 4))
         for index, variable in enumerate(
             (
+                self.audio_quality_var,
                 self.audio_level_var,
+                self.audio_noise_var,
                 self.speech_state_var,
                 self.segment_state_var,
+                self.audio_recommendation_var,
                 self.latency_state_var,
                 self.queue_state_var,
                 self.asr_mode_var,
@@ -448,11 +468,25 @@ class SimInterpGUI:
                 font=("", 8),
                 anchor="w",
                 justify="left",
-                wraplength=260,
-            ).grid(row=index // 2, column=index % 2, sticky="ew", padx=(0, 10), pady=1)
+                wraplength=280,
+            ).grid(row=index // 2 + 1, column=index % 2, sticky="ew", padx=(0, 10), pady=1)
 
         actions = tk.Frame(bottom, bg="#ffffff")
         actions.grid(row=0, column=3, padx=22, pady=12, sticky="e")
+
+        self.mic_test_btn = tk.Button(
+            actions,
+            text="测试麦克风",
+            command=self.start_microphone_test,
+            bg="#ffffff",
+            fg="#334155",
+            activebackground="#f1f5f9",
+            relief="solid",
+            bd=1,
+            padx=12,
+            pady=8,
+        )
+        self.mic_test_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         self.subtitle_window_btn = tk.Button(
             actions,
@@ -658,6 +692,11 @@ class SimInterpGUI:
                     break
         if not self.input_combo.get() and self.input_devices:
             self.input_combo.current(0)
+        self.input_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self.input_device_state_var.set(self._device_status_text()),
+        )
+        self.input_device_state_var.set(self._device_status_text())
         add_field(device_card, device_row, "输入设备", self.input_combo)
 
         language_card, language_row = create_card("语言与模型")
@@ -2152,13 +2191,65 @@ class SimInterpGUI:
             self.status_var.set(message)
         self.root.after(0, _update)
 
+    def _selected_input_device(self) -> AudioDevice | None:
+        selected_index = self.config.input_device_index
+        combo = getattr(self, "input_combo", None)
+        if combo is not None and combo.get():
+            try:
+                selected_index = self._get_device_index(combo.get())
+            except (ValueError, IndexError):
+                pass
+        if selected_index is None and self.input_devices:
+            return self.input_devices[0]
+        for device in self.input_devices:
+            if device.index == selected_index:
+                return device
+        return None
+
+    def _device_status_text(self, metrics: AudioMetrics | None = None) -> str:
+        if metrics is not None and metrics.device_name:
+            source_label = source_type_label(metrics.source_type)
+            return f"设备：{metrics.device_name} / {metrics.sample_rate}Hz / {metrics.channels}ch / {source_label}"
+        device = self._selected_input_device()
+        if device is None:
+            return "设备：未检测到输入设备"
+        source_label = source_type_label(device.source_type)
+        sample_rate = f"{device.default_sample_rate}Hz" if device.default_sample_rate else "采样率未知"
+        return f"设备：{device.name} / {sample_rate} / {device.channels}ch / {source_label}"
+
+    def _quality_label(self, quality: str) -> str:
+        return {
+            "good": "良好",
+            "silent": "无输入",
+            "low": "偏低",
+            "high": "偏高",
+            "clipping": "过载",
+            "noisy": "噪声高",
+            "waiting": "等待",
+        }.get(quality, "等待")
+
+    def _hint_label(self, hint: str) -> str:
+        return {
+            "volume too low": "音量过低",
+            "volume high": "音量偏高",
+            "background noise high": "背景噪声高",
+            "ok": "正常",
+        }.get(hint, hint or "等待")
+
     def _on_audio_metrics(self, metrics: AudioMetrics) -> None:
         def _update():
+            self.audio_meter_var.set(metrics.level_percent)
+            quality = self._quality_label(metrics.quality)
+            self.audio_quality_var.set(f"质量：{quality} / {self._hint_label(metrics.hint)}")
             self.audio_level_var.set(
-                f"音量：{metrics.dbfs:.1f} dBFS / RMS {metrics.rms:.0f} / {metrics.hint}"
+                f"音量：{metrics.dbfs:.1f} dBFS / {metrics.level_percent:.0f}% / 峰值 {metrics.peak}"
             )
-            self.speech_state_var.set("人声：检测到" if metrics.is_speech else "人声：未检测到")
+            noise = "等待采样" if metrics.noise_dbfs is None else f"{metrics.noise_dbfs:.1f} dBFS"
+            self.audio_noise_var.set(f"噪声：{noise} / 削波 {metrics.clipping_ratio * 100:.1f}%")
+            self.speech_state_var.set("VAD：人声触发" if metrics.is_speech else "VAD：静音/等待")
             self.segment_state_var.set(f"片段：{metrics.segment_ms / 1000:.1f}s")
+            self.audio_recommendation_var.set(f"建议：{metrics.recommendation}")
+            self.input_device_state_var.set(self._device_status_text(metrics))
         self.root.after(0, _update)
 
     def _on_pipeline_metrics(self, metrics: PipelineMetrics) -> None:
@@ -2182,11 +2273,89 @@ class SimInterpGUI:
 
     def _reset_metrics_display(self) -> None:
         self.audio_level_var.set("音量：等待输入")
-        self.speech_state_var.set("人声：等待检测")
+        self.audio_quality_var.set("质量：等待输入")
+        self.audio_noise_var.set("噪声：等待采样")
+        self.audio_recommendation_var.set("建议：让音量保持在 -45 到 -12 dBFS")
+        self.audio_meter_var.set(0.0)
+        self.input_device_state_var.set(self._device_status_text())
+        self.speech_state_var.set("VAD：等待检测")
         self.segment_state_var.set("片段：0.0s")
         self.latency_state_var.set("耗时：等待数据")
         self.queue_state_var.set("队列：0 / 0 / 0")
         self.asr_mode_var.set("ASR：等待启动")
+
+    def start_microphone_test(self) -> None:
+        if self.pipeline is not None:
+            self._set_status("监听运行中，停止后可单独测试麦克风")
+            return
+        if self._is_testing_microphone:
+            return
+        self._is_testing_microphone = True
+        self.mic_test_btn.config(state=tk.DISABLED, text="测试中")
+        self._set_status("正在测试输入音频...")
+        threading.Thread(target=self._microphone_test_worker, daemon=True).start()
+
+    def _microphone_test_worker(self) -> None:
+        audio = None
+        stream = None
+        try:
+            import pyaudio
+
+            device = self._selected_input_device()
+            device_index = device.index if device is not None else None
+            device_name = device.name if device is not None else "默认输入设备"
+            source_type = device.source_type if device is not None else classify_input_source(device_name)
+            sample_rate = 16000
+            channels = 1
+            frame_ms = 30
+            frame_samples = int(sample_rate * frame_ms / 1000)
+            audio = pyaudio.PyAudio()
+            stream = audio.open(
+                format=pyaudio.paInt16,
+                channels=channels,
+                rate=sample_rate,
+                input=True,
+                input_device_index=device_index,
+                frames_per_buffer=frame_samples,
+            )
+            noise_dbfs = None
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                frame = stream.read(frame_samples, exception_on_overflow=False)
+                current_dbfs = rms_to_dbfs(pcm16_rms(frame))
+                is_speech = current_dbfs > -45
+                if not is_speech and current_dbfs > -90:
+                    noise_dbfs = current_dbfs if noise_dbfs is None else noise_dbfs * 0.85 + current_dbfs * 0.15
+                self._on_audio_metrics(
+                    build_audio_metrics(
+                        frame,
+                        is_speech=is_speech,
+                        segment_ms=0,
+                        frame_ms=frame_ms,
+                        noise_dbfs=noise_dbfs,
+                        sample_rate=sample_rate,
+                        channels=channels,
+                        device_name=device_name,
+                        source_type=source_type,
+                    )
+                )
+            self._set_status("麦克风测试完成")
+        except Exception as error:
+            self._set_status(f"麦克风测试失败：{error}")
+            self.root.after(0, lambda: messagebox.showerror("错误", f"麦克风测试失败：{error}"))
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            if audio is not None:
+                audio.terminate()
+            def _restore_button():
+                self._is_testing_microphone = False
+                self.mic_test_btn.config(state=tk.NORMAL, text="测试麦克风")
+            self.root.after(0, _restore_button)
 
     def _set_pause_ready(self) -> None:
         if self.pipeline is None:
@@ -2584,6 +2753,7 @@ class SimInterpGUI:
         # Disable inputs immediately to prevent multiple clicks
         self.is_paused = False
         self.start_btn.config(state=tk.DISABLED)
+        self.mic_test_btn.config(state=tk.DISABLED)
         self._set_pause_disabled()
         self.stop_btn.config(
             bg="#dc2626",
@@ -2753,6 +2923,7 @@ class SimInterpGUI:
         self.is_paused = False
         self._reset_metrics_display()
         self.start_btn.config(state=tk.NORMAL, bg="#2563eb", fg="#ffffff")
+        self.mic_test_btn.config(state=tk.NORMAL, text="测试麦克风")
         self._set_pause_disabled()
         self.stop_btn.config(
             state=tk.DISABLED,

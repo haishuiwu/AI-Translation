@@ -9,7 +9,8 @@ from typing import Callable, Optional
 
 from ..config import AppConfig
 from ..logging_utils import RichLogger
-from .metrics import AudioMetrics, build_audio_metrics
+from .devices import classify_input_source
+from .metrics import AudioMetrics, build_audio_metrics, pcm16_rms, rms_to_dbfs
 from .vad import AudioSegment, VADSegmenter, VoiceActivityDetector
 
 
@@ -35,9 +36,16 @@ class VADStreamCapture:
         self._thread: Optional[threading.Thread] = None
         self._segmenter: Optional[VADSegmenter] = None
         self._last_metrics_at = 0.0
+        self._noise_dbfs: Optional[float] = None
+        self._device_name = ""
+        self._source_type = "unknown"
 
     def start(self) -> None:
         self._stop_event.clear()
+        self._last_metrics_at = 0.0
+        self._noise_dbfs = None
+        self._device_name = ""
+        self._source_type = "unknown"
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -61,6 +69,7 @@ class VADStreamCapture:
         audio = pyaudio.PyAudio()
         stream = None
         try:
+            self._load_device_info(audio)
             frame_samples = int(self.sample_rate * self.frame_duration_ms / 1000)
             detector = VoiceActivityDetector(
                 engine=self.config.vad_engine,
@@ -104,6 +113,8 @@ class VADStreamCapture:
                     except Exception as error:  # pragma: no cover - runtime safety
                         self.logger.log_exception(error)
                 is_speech = detector.is_speech(frame)
+                if not is_speech:
+                    self._update_noise_floor(frame)
                 for segment in self._segmenter.process_frame(frame, speech=is_speech):
                     self._handle_segment(segment)
                 self._log_audio_metrics(
@@ -112,6 +123,11 @@ class VADStreamCapture:
                         is_speech=is_speech,
                         segment_ms=self._segmenter.current_segment_ms,
                         frame_ms=self.frame_duration_ms,
+                        noise_dbfs=self._noise_dbfs,
+                        sample_rate=self.sample_rate,
+                        channels=self.channels,
+                        device_name=self._device_name,
+                        source_type=self._source_type,
                     )
                 )
         except Exception as error:  # pragma: no cover - runtime safety
@@ -125,6 +141,28 @@ class VADStreamCapture:
                     pass
             audio.terminate()
             self.logger.log_panel("VAD capture stopped.", "ACTION", "magenta3")
+
+    def _load_device_info(self, audio) -> None:
+        try:
+            if self.config.input_device_index is None:
+                info = audio.get_default_input_device_info()
+            else:
+                info = audio.get_device_info_by_index(self.config.input_device_index)
+        except Exception:
+            self._device_name = "默认输入设备"
+            self._source_type = "unknown"
+            return
+        self._device_name = str(info.get("name", "默认输入设备"))
+        self._source_type = classify_input_source(self._device_name)
+
+    def _update_noise_floor(self, frame: bytes) -> None:
+        current_dbfs = rms_to_dbfs(pcm16_rms(frame))
+        if current_dbfs <= -90:
+            return
+        if self._noise_dbfs is None:
+            self._noise_dbfs = current_dbfs
+        else:
+            self._noise_dbfs = self._noise_dbfs * 0.85 + current_dbfs * 0.15
 
     def _log_audio_metrics(self, metrics: AudioMetrics) -> None:
         now = time.monotonic()

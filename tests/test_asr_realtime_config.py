@@ -23,7 +23,11 @@ class ASRRealtimeConfigTests(unittest.TestCase):
                 ]
             )
 
-            with patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True):
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
                 config = build_config(args)
 
         preset = preset_values("balanced")
@@ -61,7 +65,11 @@ class ASRRealtimeConfigTests(unittest.TestCase):
                 ]
             )
 
-            with patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True):
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
                 config = build_config(args)
 
         self.assertEqual(config.asr_quality_preset, "accurate")

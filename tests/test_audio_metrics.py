@@ -2,7 +2,17 @@ from __future__ import annotations
 
 import unittest
 
-from src.siminterp.audio.metrics import build_audio_metrics, classify_audio, pcm16_rms, rms_to_dbfs
+from src.siminterp.audio.devices import classify_input_source, source_type_label
+from src.siminterp.audio.metrics import (
+    audio_level_percent,
+    build_audio_metrics,
+    classify_audio,
+    pcm16_clipping_ratio,
+    pcm16_peak,
+    pcm16_rms,
+    recommendation_for_quality,
+    rms_to_dbfs,
+)
 
 
 def pcm_frame(amplitude: int, samples: int = 480) -> bytes:
@@ -30,6 +40,66 @@ class AudioMetricsTests(unittest.TestCase):
         self.assertTrue(metrics.is_speech)
         self.assertEqual(metrics.segment_ms, 900)
         self.assertIn(metrics.hint, {"ok", "volume high"})
+        self.assertGreater(metrics.level_percent, 0)
+        self.assertEqual(metrics.vad_state, "speech")
+
+    def test_audio_metrics_detects_clipping_and_recommends_lower_volume(self) -> None:
+        frame = pcm_frame(32767)
+        metrics = build_audio_metrics(
+            frame,
+            is_speech=True,
+            segment_ms=30,
+            frame_ms=30,
+            source_type="microphone",
+        )
+
+        self.assertEqual(pcm16_peak(frame), 32767)
+        self.assertGreater(pcm16_clipping_ratio(frame), 0.9)
+        self.assertEqual(metrics.quality, "clipping")
+        self.assertIn("降低音量", metrics.recommendation)
+
+    def test_audio_metrics_reports_noise_and_device_context(self) -> None:
+        metrics = build_audio_metrics(
+            pcm_frame(800),
+            is_speech=False,
+            segment_ms=0,
+            frame_ms=30,
+            noise_dbfs=-34.0,
+            sample_rate=16000,
+            channels=1,
+            device_name="VB-Audio Cable",
+            source_type="virtual",
+        )
+
+        self.assertEqual(metrics.quality, "noisy")
+        self.assertEqual(metrics.noise_dbfs, -34.0)
+        self.assertEqual(metrics.sample_rate, 16000)
+        self.assertEqual(metrics.channels, 1)
+        self.assertEqual(metrics.device_name, "VB-Audio Cable")
+        self.assertEqual(metrics.source_type, "virtual")
+
+    def test_audio_level_percent_maps_recommended_range(self) -> None:
+        self.assertEqual(audio_level_percent(-80), 0.0)
+        self.assertEqual(audio_level_percent(-6), 100.0)
+        self.assertGreater(audio_level_percent(-30), 0.0)
+        self.assertLess(audio_level_percent(-30), 100.0)
+
+    def test_input_source_classification(self) -> None:
+        self.assertEqual(classify_input_source("Microsoft Microphone Array"), "microphone")
+        self.assertEqual(classify_input_source("麦克风阵列 (Realtek Audio)"), "microphone")
+        self.assertEqual(classify_input_source("Stereo Mix"), "system")
+        self.assertEqual(classify_input_source("立体声混音 (Realtek Audio)"), "system")
+        self.assertEqual(classify_input_source("电脑扬声器 (Realtek HD Audio output)"), "system")
+        self.assertEqual(classify_input_source("VB-Audio Virtual Cable"), "virtual")
+        self.assertEqual(classify_input_source("虚拟声卡输入"), "virtual")
+        self.assertEqual(source_type_label("virtual"), "虚拟声卡")
+        self.assertIn("等待稳定输入", recommendation_for_quality("waiting"))
+
+    def test_recommendation_mentions_better_source_for_computer_audio(self) -> None:
+        recommendation = recommendation_for_quality("waiting", "microphone")
+
+        self.assertIn("系统混音", recommendation)
+        self.assertIn("虚拟声卡", recommendation)
 
 
 if __name__ == "__main__":
