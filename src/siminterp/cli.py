@@ -10,6 +10,7 @@ from .openai_models import (
     TRANSLATION_MODELS,
 )
 from .asr_presets import ASR_QUALITY_PRESETS
+from .scenario_presets import SCENARIO_PRESET_KEYS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -50,6 +51,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Language code or name for translation output.",
     )
     parser.add_argument(
+        "--scenario-preset",
+        choices=SCENARIO_PRESET_KEYS,
+        help="Scenario preset for live interpretation, such as technical, conference, course, fast, or accurate.",
+    )
+    parser.add_argument(
         "--translate",
         action="store_true",
         help="Enable translation of transcripts using the OpenAI API.",
@@ -75,31 +81,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--vad-aggressiveness",
         type=int,
-        default=2,
+        default=None,
         help="VAD aggressiveness from 0 to 3.",
     )
     parser.add_argument(
         "--vad-pre-roll-ms",
         type=int,
-        default=300,
+        default=None,
         help="Milliseconds of audio kept before detected speech to avoid missing sentence starts.",
     )
     parser.add_argument(
         "--vad-end-silence-ms",
         type=int,
-        default=700,
+        default=None,
         help="Milliseconds of silence before a VAD segment is considered complete.",
     )
     parser.add_argument(
         "--min-segment-seconds",
         type=float,
-        default=0.5,
+        default=None,
         help="Minimum VAD segment duration to send to ASR.",
     )
     parser.add_argument(
         "--max-segment-seconds",
         type=float,
-        default=10.0,
+        default=None,
         help="Maximum VAD segment duration before a segment is forced out.",
     )
     parser.add_argument(
@@ -142,13 +148,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--asr-correction-window",
         type=int,
-        default=3,
+        default=None,
         help="Number of recent source transcript segments that may be corrected, from 1 to 3.",
     )
     parser.add_argument(
         "--asr-correction-max-revisions",
         type=int,
-        default=2,
+        default=None,
         help="Maximum ASR source revisions allowed per segment.",
     )
     parser.add_argument(
@@ -160,13 +166,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--correction-window",
         type=int,
-        default=3,
+        default=None,
         help="Number of recent subtitle lines that may be corrected, from 1 to 3.",
     )
     parser.add_argument(
         "--max-translation-queue",
         type=int,
-        default=3,
+        default=None,
         help="Maximum pending transcript chunks waiting for translation before stale chunks are dropped.",
     )
     parser.add_argument(
@@ -241,7 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--asr-quality-preset",
         choices=ASR_QUALITY_PRESETS,
-        default="balanced",
+        default=None,
         help="ASR quality preset used to fill unspecified realtime decoding settings.",
     )
     parser.add_argument(
@@ -367,7 +373,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--history",
         type=int,
-        default=10,
+        default=None,
         help="Number of previous translated chunks to include as context.",
     )
     parser.add_argument(

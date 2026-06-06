@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 from .asr_presets import normalize_asr_preset, preset_values
 from .openai_models import DEFAULT_TTS_MODEL, DEFAULT_TRANSLATION_MODEL
+from .scenario_presets import normalize_scenario_preset, scenario_values
 
 
 @dataclass(slots=True)
@@ -35,6 +36,7 @@ class AppConfig:
     max_segment_seconds: float
     dictionary_path: Optional[Path]
     topic: str
+    scenario_preset: str
     openai_model: str
     tts_voice: str
     tts_provider: str
@@ -101,8 +103,9 @@ def build_config(args) -> AppConfig:
     base_url = getattr(args, "base_url", None) or os.getenv("OPENAI_BASE_URL") or None
 
     dictionary_path: Optional[Path] = None
-    if getattr(args, "dictionary", None):
-        dictionary_path = Path(args.dictionary).expanduser()
+    dictionary_value = getattr(args, "dictionary", None) or os.getenv("DICTIONARY_PATH")
+    if dictionary_value:
+        dictionary_path = Path(dictionary_value).expanduser()
         if not dictionary_path.exists():
             raise FileNotFoundError(f"Dictionary file not found: {dictionary_path}")
 
@@ -113,8 +116,14 @@ def build_config(args) -> AppConfig:
     if whisper_threads is not None and whisper_threads <= 0:
         raise ValueError("--whisper-threads must be a positive integer if provided")
 
+    scenario_preset = normalize_scenario_preset(
+        getattr(args, "scenario_preset", None) or os.getenv("SCENARIO_PRESET")
+    )
+    scenario = scenario_values(scenario_preset)
     asr_quality_preset = normalize_asr_preset(
-        getattr(args, "asr_quality_preset", None) or os.getenv("ASR_QUALITY_PRESET")
+        getattr(args, "asr_quality_preset", None)
+        or os.getenv("ASR_QUALITY_PRESET")
+        or scenario.asr_quality_preset
     )
     preset = preset_values(asr_quality_preset)
 
@@ -127,13 +136,13 @@ def build_config(args) -> AppConfig:
     vad_enabled = bool(getattr(args, "vad_enabled", False) or audio_capture_mode == "vad")
     if vad_enabled:
         audio_capture_mode = "vad"
-    vad_aggressiveness = max(0, min(3, int(getattr(args, "vad_aggressiveness", 2))))
-    vad_pre_roll_ms = max(0, int(getattr(args, "vad_pre_roll_ms", 300)))
-    vad_end_silence_ms = max(100, int(getattr(args, "vad_end_silence_ms", 700)))
-    min_segment_seconds = max(0.1, float(getattr(args, "min_segment_seconds", 0.5)))
+    vad_aggressiveness = max(0, min(3, int(_value_or_default(getattr(args, "vad_aggressiveness", None), 2))))
+    vad_pre_roll_ms = max(0, int(_value_or_default(getattr(args, "vad_pre_roll_ms", None), scenario.vad_pre_roll_ms)))
+    vad_end_silence_ms = max(100, int(_value_or_default(getattr(args, "vad_end_silence_ms", None), scenario.vad_end_silence_ms)))
+    min_segment_seconds = max(0.1, float(_value_or_default(getattr(args, "min_segment_seconds", None), scenario.min_segment_seconds)))
     max_segment_seconds = max(
         min_segment_seconds,
-        float(getattr(args, "max_segment_seconds", 10.0)),
+        float(_value_or_default(getattr(args, "max_segment_seconds", None), scenario.max_segment_seconds)),
     )
     whisper_internal_vad_arg = getattr(args, "whisper_internal_vad", None)
     if whisper_internal_vad_arg is None:
@@ -145,21 +154,21 @@ def build_config(args) -> AppConfig:
         streaming_asr_enabled = False
     partial_window_seconds = max(
         1.0,
-        float(getattr(args, "partial_window_seconds", None) or preset.partial_window_seconds),
+        float(_value_or_default(getattr(args, "partial_window_seconds", None), scenario.partial_window_seconds)),
     )
     partial_update_interval_ms = max(
         200,
-        int(getattr(args, "partial_update_interval_ms", None) or preset.partial_update_interval_ms),
+        int(_value_or_default(getattr(args, "partial_update_interval_ms", None), scenario.partial_update_interval_ms)),
     )
     final_merge_window = max(1, min(5, int(getattr(args, "final_merge_window", 3))))
 
-    chunk_history = max(1, getattr(args, "history", 10))
+    chunk_history = max(1, int(_value_or_default(getattr(args, "history", None), scenario.chunk_history)))
     subtitle_font_size = max(12, min(36, int(getattr(args, "subtitle_font_size", 20))))
     subtitle_max_lines = max(3, min(6, int(getattr(args, "subtitle_max_lines", 4))))
-    asr_correction_window = max(1, min(3, int(getattr(args, "asr_correction_window", 3))))
-    asr_correction_max_revisions = max(1, int(getattr(args, "asr_correction_max_revisions", 2)))
-    correction_window = max(1, min(3, int(getattr(args, "correction_window", 3))))
-    max_translation_queue = max(1, int(getattr(args, "max_translation_queue", 3)))
+    asr_correction_window = max(1, min(3, int(_value_or_default(getattr(args, "asr_correction_window", None), scenario.asr_correction_window))))
+    asr_correction_max_revisions = max(1, int(_value_or_default(getattr(args, "asr_correction_max_revisions", None), scenario.asr_correction_max_revisions)))
+    correction_window = max(1, min(3, int(_value_or_default(getattr(args, "correction_window", None), scenario.correction_window))))
+    max_translation_queue = max(1, int(_value_or_default(getattr(args, "max_translation_queue", None), scenario.max_translation_queue)))
     stop_join_timeout = max(0.2, float(getattr(args, "stop_join_timeout", 0.8)))
 
     # Priority: CLI args > Environment variables > Default values
@@ -229,6 +238,7 @@ def build_config(args) -> AppConfig:
         max_segment_seconds=max_segment_seconds,
         dictionary_path=dictionary_path,
         topic=getattr(args, "topic", ""),
+        scenario_preset=scenario_preset,
         openai_model=openai_model,
         tts_voice=getattr(args, "voice", "alloy"),
         tts_provider=getattr(args, "tts_provider", "openai"),
@@ -277,3 +287,7 @@ def build_config(args) -> AppConfig:
         max_translation_queue=max_translation_queue,
         stop_join_timeout=stop_join_timeout,
     )
+
+
+def _value_or_default(value, default):
+    return default if value is None else value

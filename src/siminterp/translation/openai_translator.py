@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from openai import OpenAI
 
+from ..dictionary import TranslationTerminology, format_terminology_for_prompt
 from ..openai_models import RESPONSES_ONLY_MODELS
+from ..scenario_presets import scenario_values
 
 
 @dataclass(slots=True)
@@ -14,6 +16,8 @@ class OpenAITranslator:
     client: OpenAI
     model: str
     temperature: float = 0.0
+    scenario_preset: str = "general"
+    terminology: TranslationTerminology = field(default_factory=TranslationTerminology)
 
     def translate(self, sentence: str, target_language: str, previous_chunks: Sequence[str], topic: str) -> str:
         user_prompt = self._build_prompt(sentence, target_language, previous_chunks, topic)
@@ -51,13 +55,21 @@ class OpenAITranslator:
         if not previous_context:
             previous_context = "None"
         topic_line = topic or "General conversation"
+        terminology_rules = format_terminology_for_prompt(self.terminology)
         return (
             "Translate the following sentence into {language}. "
             "You must output ONLY the translation. Do not include any notes, explanations, or the original text.\n\n"
             "Sentence: {sentence}\n"
             "Previous Chunks: {previous}\n"
-            "Topic: {topic}"
-        ).format(language=target_language, sentence=sentence, previous=previous_context, topic=topic_line)
+            "Topic: {topic}\n"
+            "Terminology Rules:\n{terminology}"
+        ).format(
+            language=target_language,
+            sentence=sentence,
+            previous=previous_context,
+            topic=topic_line,
+            terminology=terminology_rules,
+        )
 
     def _build_revision_prompt(
         self,
@@ -68,6 +80,7 @@ class OpenAITranslator:
     ) -> str:
         previous_context = "\n".join(chunk for chunk in previous_chunks if chunk).strip() or "None"
         topic_line = topic or "General conversation"
+        terminology_rules = format_terminology_for_prompt(self.terminology)
         rows = []
         for segment in segments:
             rows.append(
@@ -86,12 +99,14 @@ class OpenAITranslator:
             "Do not include markdown, comments, explanations, or extra keys.\n\n"
             "Recent Segments: {segments}\n"
             "Previous Stable Context: {previous}\n"
-            "Topic: {topic}"
+            "Topic: {topic}\n"
+            "Terminology Rules:\n{terminology}"
         ).format(
             language=target_language,
             segments=json.dumps(rows, ensure_ascii=False),
             previous=previous_context,
             topic=topic_line,
+            terminology=terminology_rules,
         )
 
     def _build_source_revision_prompt(
@@ -102,6 +117,7 @@ class OpenAITranslator:
     ) -> str:
         previous_context = "\n".join(chunk for chunk in previous_chunks if chunk).strip() or "None"
         topic_line = topic or "General conversation"
+        terminology_rules = format_terminology_for_prompt(self.terminology)
         rows = []
         for segment in segments:
             rows.append(
@@ -120,11 +136,31 @@ class OpenAITranslator:
             "Do not include markdown, comments, explanations, or extra keys.\n\n"
             "Recent Segments: {segments}\n"
             "Previous Translation Context: {previous}\n"
-            "Topic: {topic}"
+            "Topic: {topic}\n"
+            "Expected Terminology:\n{terminology}"
         ).format(
             segments=json.dumps(rows, ensure_ascii=False),
             previous=previous_context,
             topic=topic_line,
+            terminology=terminology_rules,
+        )
+
+    def _translation_system_prompt(self) -> str:
+        scenario = scenario_values(self.scenario_preset)
+        return (
+            "You are a professional simultaneous interpreter. "
+            "Focus on faithful, natural-sounding translations and maintain tone. "
+            f"Scenario: {scenario.label}. {scenario.translation_style} "
+            "Follow terminology rules exactly. Output ONLY the translation."
+        )
+
+    def _revision_system_prompt(self) -> str:
+        scenario = scenario_values(self.scenario_preset)
+        return (
+            "You revise live interpretation subtitles. "
+            f"Scenario: {scenario.label}. {scenario.translation_style} "
+            "Follow terminology rules exactly. "
+            "You must return only valid JSON arrays matching the requested schema."
         )
 
     def _translate_with_chat_completions(self, user_prompt: str) -> str:
@@ -134,11 +170,7 @@ class OpenAITranslator:
             messages=[
                 {
                     "role": "system",
-                    "content": (
-                        "You are a professional simultaneous interpreter. "
-                        "Focus on faithful, natural-sounding translations and maintain tone. "
-                        "Output ONLY the translation."
-                    ),
+                    "content": self._translation_system_prompt(),
                 },
                 {"role": "user", "content": user_prompt},
             ],
@@ -152,10 +184,7 @@ class OpenAITranslator:
             messages=[
                 {
                     "role": "system",
-                    "content": (
-                        "You revise live interpretation subtitles. "
-                        "You must return only valid JSON arrays matching the requested schema."
-                    ),
+                    "content": self._revision_system_prompt(),
                 },
                 {"role": "user", "content": user_prompt},
             ],
@@ -171,11 +200,7 @@ class OpenAITranslator:
                     "content": [
                         {
                             "type": "input_text",
-                            "text": (
-                                "You are a professional simultaneous interpreter. "
-                                "Focus on faithful, natural-sounding translations and maintain tone. "
-                                "Output ONLY the translation."
-                            ),
+                            "text": self._translation_system_prompt(),
                         }
                     ],
                 },
@@ -201,10 +226,7 @@ class OpenAITranslator:
                     "content": [
                         {
                             "type": "input_text",
-                            "text": (
-                                "You revise live interpretation subtitles. "
-                                "You must return only valid JSON arrays matching the requested schema."
-                            ),
+                            "text": self._revision_system_prompt(),
                         }
                     ],
                 },

@@ -1,26 +1,62 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, Mapping, Optional
+
+
+@dataclass(slots=True)
+class TranslationTerminology:
+    mappings: Dict[str, str] = field(default_factory=dict)
+    preserve_terms: list[str] = field(default_factory=list)
+
+    def is_empty(self) -> bool:
+        return not self.mappings and not self.preserve_terms
 
 
 def load_dictionary(path: Optional[Path]) -> Dict[str, str]:
     """Load domain specific terminology mappings from ``term=translation`` lines."""
 
+    return load_terminology(path).mappings
+
+
+def load_terminology(path: Optional[Path]) -> TranslationTerminology:
+    """Load translation mappings and preserve-only terms from a terminology file.
+
+    Supported line formats:
+    - ``source=target``: translate source term using target.
+    - ``source=`` or ``source``: preserve the source term as written.
+    - Lines starting with ``#`` are ignored.
+    """
+
     if path is None:
-        return {}
+        return TranslationTerminology()
 
     custom: Dict[str, str] = {}
+    preserve_terms: list[str] = []
+    seen_preserve: set[str] = set()
     with path.open("r", encoding="utf-8") as handle:
         for line in handle:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
             if "=" not in line:
+                term = line.strip()
+                if term and term.lower() not in seen_preserve:
+                    preserve_terms.append(term)
+                    seen_preserve.add(term.lower())
                 continue
             term, translation = line.split("=", 1)
             term = term.strip()
             translation = translation.strip()
-            if term:
+            if not term:
+                continue
+            if translation:
                 custom[term] = translation
-    return custom
+            elif term.lower() not in seen_preserve:
+                preserve_terms.append(term)
+                seen_preserve.add(term.lower())
+    return TranslationTerminology(mappings=custom, preserve_terms=preserve_terms)
 
 
 def preprocess_text(text: str, mapping: Mapping[str, str]) -> str:
@@ -54,6 +90,52 @@ def source_terms(mapping: Mapping[str, str], limit: int = 40) -> list[str]:
     return terms
 
 
+def terminology_source_terms(terminology: TranslationTerminology, limit: int = 40) -> list[str]:
+    terms = list(terminology.mappings)
+    terms.extend(terminology.preserve_terms)
+    return _dedupe_terms(terms, limit=limit)
+
+
+def format_terminology_for_prompt(terminology: TranslationTerminology, limit: int = 40) -> str:
+    """Format terminology rules for translation and correction prompts."""
+
+    if terminology.is_empty():
+        return "None"
+
+    lines: list[str] = []
+    used = 0
+    seen: set[str] = set()
+    for term, translation in terminology.mappings.items():
+        normalized = " ".join(term.strip().split())
+        translated = " ".join(str(translation).strip().split())
+        if not normalized or not translated:
+            continue
+        key = normalized.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"- {normalized} => {translated}")
+        used += 1
+        if used >= limit:
+            break
+
+    if used < limit:
+        for term in terminology.preserve_terms:
+            normalized = " ".join(str(term).strip().split())
+            if not normalized:
+                continue
+            key = normalized.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            lines.append(f"- Preserve: {normalized}")
+            used += 1
+            if used >= limit:
+                break
+
+    return "\n".join(lines) if lines else "None"
+
+
 def build_asr_initial_prompt(
     *,
     user_prompt: str = "",
@@ -75,7 +157,19 @@ def build_asr_initial_prompt(
     if topic:
         parts.append(f"Context: {topic}.")
 
-    cleaned_terms = []
+    cleaned_terms = _dedupe_terms(terms)
+
+    if cleaned_terms:
+        parts.append("Expected terminology: " + ", ".join(cleaned_terms) + ".")
+
+    prompt = " ".join(parts).strip()
+    if len(prompt) <= max_chars:
+        return prompt
+    return prompt[:max_chars].rstrip(" ,.;")
+
+
+def _dedupe_terms(terms: Iterable[str], limit: int = 40) -> list[str]:
+    cleaned_terms: list[str] = []
     seen: set[str] = set()
     for term in terms:
         normalized = " ".join(str(term).strip().split())
@@ -86,11 +180,6 @@ def build_asr_initial_prompt(
             continue
         seen.add(key)
         cleaned_terms.append(normalized)
-
-    if cleaned_terms:
-        parts.append("Expected terminology: " + ", ".join(cleaned_terms) + ".")
-
-    prompt = " ".join(parts).strip()
-    if len(prompt) <= max_chars:
-        return prompt
-    return prompt[:max_chars].rstrip(" ,.;")
+        if len(cleaned_terms) >= limit:
+            break
+    return cleaned_terms

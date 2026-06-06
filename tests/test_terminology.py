@@ -1,0 +1,52 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from src.siminterp.dictionary import (
+    format_terminology_for_prompt,
+    load_dictionary,
+    load_terminology,
+    terminology_source_terms,
+)
+
+
+class TerminologyTests(unittest.TestCase):
+    def test_load_terminology_supports_mappings_and_preserve_terms(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "terms.txt"
+            path.write_text(
+                "\n".join(
+                    [
+                        "# comment",
+                        "Kubernetes=Kubernetes",
+                        "React",
+                        "Docker Compose=",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            terminology = load_terminology(path)
+            dictionary = load_dictionary(path)
+
+        self.assertEqual(terminology.mappings, {"Kubernetes": "Kubernetes"})
+        self.assertEqual(terminology.preserve_terms, ["React", "Docker Compose"])
+        self.assertEqual(dictionary, {"Kubernetes": "Kubernetes"})
+
+    def test_terminology_prompt_and_source_terms_include_preserve_terms(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "terms.txt"
+            path.write_text("API=应用程序接口\nReact\n", encoding="utf-8")
+
+            terminology = load_terminology(path)
+
+        prompt = format_terminology_for_prompt(terminology)
+        self.assertIn("API => 应用程序接口", prompt)
+        self.assertIn("Preserve: React", prompt)
+        self.assertEqual(terminology_source_terms(terminology), ["API", "React"])
+
+
+if __name__ == "__main__":
+    unittest.main()

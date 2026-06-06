@@ -6,7 +6,12 @@ from rich.console import Console
 from .audio.devices import print_devices
 from .cli import parse_args
 from .config import AppConfig, build_config
-from .dictionary import build_asr_initial_prompt, load_dictionary, source_terms
+from .dictionary import (
+    TranslationTerminology,
+    build_asr_initial_prompt,
+    load_terminology,
+    terminology_source_terms,
+)
 from .logging_utils import RichLogger
 from .pipeline import InterpretationPipeline
 from .transcription.engines import create_transcriber
@@ -14,10 +19,20 @@ from .translation.openai_translator import OpenAITranslator
 from .tts.speech import OpenAITTSEngine, CoquiTTSEngine, EdgeTTSEngine, TTSEngineProtocol
 
 
-def build_translator(config: AppConfig, client: OpenAI) -> OpenAITranslator | None:
+def build_translator(
+    config: AppConfig,
+    client: OpenAI,
+    terminology: TranslationTerminology | None = None,
+) -> OpenAITranslator | None:
     if not config.enable_translation:
         return None
-    return OpenAITranslator(client=client, model=config.openai_model, temperature=config.translation_temperature)
+    return OpenAITranslator(
+        client=client,
+        model=config.openai_model,
+        temperature=config.translation_temperature,
+        scenario_preset=config.scenario_preset,
+        terminology=terminology or TranslationTerminology(),
+    )
 
 
 def build_tts_engine(config: AppConfig, client: OpenAI) -> TTSEngineProtocol | None:
@@ -54,17 +69,18 @@ def main() -> None:
 
     logger = RichLogger(log_file=config.log_file)
 
-    dictionary = load_dictionary(config.dictionary_path)
-    if dictionary:
+    terminology = load_terminology(config.dictionary_path)
+    dictionary = terminology.mappings
+    if not terminology.is_empty():
         logger.log_panel(
-            f"Loaded {len(dictionary)} custom terms from {config.dictionary_path}",
+            f"Loaded {len(dictionary)} custom terms and {len(terminology.preserve_terms)} preserve terms from {config.dictionary_path}",
             "INFO",
             "cyan",
         )
     config.whisper_initial_prompt = build_asr_initial_prompt(
         user_prompt=config.whisper_initial_prompt,
         topic=config.topic,
-        terms=source_terms(dictionary),
+        terms=terminology_source_terms(terminology),
         max_chars=config.whisper_prompt_max_chars,
     )
     if config.whisper_initial_prompt:
@@ -76,7 +92,7 @@ def main() -> None:
 
     client = OpenAI(api_key=config.api_key, base_url=config.base_url)
     transcriber = create_transcriber(config)
-    translator = build_translator(config, client)
+    translator = build_translator(config, client, terminology)
     tts_engine = build_tts_engine(config, client)
 
     if config.enable_translation and translator is None:

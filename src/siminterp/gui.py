@@ -2,6 +2,7 @@ import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox
 import threading
 import os
+from pathlib import Path
 from typing import Optional
 
 from openai import OpenAI
@@ -14,8 +15,14 @@ from .asr_presets import ASR_QUALITY_PRESETS, preset_values
 from .pipeline import InterpretationPipeline
 from .logging_utils import RichLogger
 from .transcription.engines import create_transcriber
-from .dictionary import build_asr_initial_prompt, load_dictionary, source_terms
+from .dictionary import build_asr_initial_prompt, load_terminology, terminology_source_terms
 from .openai_models import TRANSLATION_MODELS
+from .scenario_presets import (
+    SCENARIO_PRESET_LABELS,
+    normalize_scenario_preset,
+    scenario_label,
+    scenario_values,
+)
 from .subtitles import SubtitleBuffer
 from .subtitle_window import SubtitleWindow
 from .__main__ import build_translator
@@ -656,6 +663,11 @@ class SimInterpGUI:
         language_card, language_row = create_card("语言与模型")
         language_card.grid(row=0, column=1, sticky="new", padx=(8, 0), pady=(0, 16))
 
+        self.scenario_preset_var = tk.StringVar(value=scenario_label(self.config.scenario_preset))
+        self.scenario_preset_combo = combo(language_card, self.scenario_preset_var, SCENARIO_PRESET_LABELS, True)
+        self.scenario_preset_combo.bind("<<ComboboxSelected>>", self._on_scenario_preset_selected)
+        add_field(language_card, language_row, "场景预设", self.scenario_preset_combo)
+
         self.input_lang_var = tk.StringVar(value=self.config.input_language)
         self.input_lang_combo = combo(language_card, self.input_lang_var, ["en", "zh", "fr", "es", "de", "ja", "ko"])
         add_field(language_card, language_row, "输入语言", self.input_lang_combo)
@@ -701,6 +713,12 @@ class SimInterpGUI:
         self.topic_var = tk.StringVar(value=self.config.topic)
         self.topic_entry = entry(language_card, self.topic_var)
         add_field(language_card, language_row, "主题提示", self.topic_entry)
+
+        self.terminology_path_var = tk.StringVar(
+            value=str(self.config.dictionary_path) if self.config.dictionary_path else ""
+        )
+        self.terminology_path_entry = entry(language_card, self.terminology_path_var)
+        add_field(language_card, language_row, "术语表文件", self.terminology_path_entry)
 
         self.whisper_initial_prompt_var = tk.StringVar(value=self.config.whisper_initial_prompt)
         self.whisper_initial_prompt_entry = entry(language_card, self.whisper_initial_prompt_var)
@@ -829,8 +847,80 @@ class SimInterpGUI:
         self.subtitle_top_check.config(command=self._apply_subtitle_options)
         add_check(subtitle_card, subtitle_row, self.subtitle_top_check)
 
+        terminology_card, terminology_row = create_card("术语表", "#2563eb")
+        terminology_card.grid(row=3, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 16))
+        terminology_card.grid_rowconfigure(terminology_row["value"] + 3, weight=1)
+
+        self.new_term_var = tk.StringVar()
+        self.new_term_entry = entry(terminology_card, self.new_term_var)
+        add_field(terminology_card, terminology_row, "源术语", self.new_term_entry)
+
+        self.new_translation_var = tk.StringVar()
+        self.new_translation_entry = entry(terminology_card, self.new_translation_var)
+        add_field(terminology_card, terminology_row, "译法/留空保留", self.new_translation_entry)
+
+        terminology_actions = tk.Frame(terminology_card, bg="#ffffff")
+        terminology_actions.grid(
+            row=terminology_row["value"],
+            column=0,
+            columnspan=2,
+            sticky="e",
+            padx=18,
+            pady=(2, 10),
+        )
+        terminology_row["value"] += 1
+        tk.Button(
+            terminology_actions,
+            text="加入术语",
+            command=self.add_terminology_entry,
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=12,
+            pady=6,
+            font=("", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Button(
+            terminology_actions,
+            text="预览术语",
+            command=self.preview_terminology,
+            bg="#ffffff",
+            fg="#334155",
+            activebackground="#f1f5f9",
+            relief="solid",
+            bd=1,
+            padx=12,
+            pady=6,
+            font=("", 9, "bold"),
+        ).pack(side=tk.LEFT)
+
+        self.terminology_preview = scrolledtext.ScrolledText(
+            terminology_card,
+            height=7,
+            relief="flat",
+            borderwidth=0,
+            bg="#f8fafc",
+            fg="#1f2937",
+            insertbackground="#1f2937",
+            padx=14,
+            pady=10,
+            font=("Consolas", 10),
+        )
+        self.terminology_preview.grid(
+            row=terminology_row["value"],
+            column=0,
+            columnspan=2,
+            sticky="nsew",
+            padx=18,
+            pady=(0, 14),
+        )
+        terminology_row["value"] += 1
+        self.terminology_preview.insert(tk.END, "术语表预览将显示在这里。")
+
         env_card, env_row = create_card("高级配置 / 环境变量", "#475569")
-        env_card.grid(row=3, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 16))
+        env_card.grid(row=4, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 16))
         env_card.grid_rowconfigure(env_row["value"], weight=1)
 
         self.env_text = scrolledtext.ScrolledText(
@@ -2018,6 +2108,12 @@ class SimInterpGUI:
             self.config.base_url = os.getenv("OPENAI_BASE_URL") or None
             self.config.openai_model = os.getenv("OPENAI_TRANSLATION_MODEL", self.config.openai_model)
             self.config.asr_provider = os.getenv("ASR_PROVIDER", self.config.asr_provider)
+            self.config.scenario_preset = normalize_scenario_preset(
+                os.getenv("SCENARIO_PRESET", self.config.scenario_preset)
+            )
+            dictionary_path_value = os.getenv("DICTIONARY_PATH")
+            if dictionary_path_value:
+                self.config.dictionary_path = Path(dictionary_path_value).expanduser()
             self.config.cloud_asr_api_key = os.getenv("CLOUD_ASR_API_KEY", self.config.cloud_asr_api_key)
             self.config.cloud_asr_base_url = os.getenv("CLOUD_ASR_BASE_URL") or None
             self.config.cloud_asr_model = os.getenv("CLOUD_ASR_MODEL", self.config.cloud_asr_model)
@@ -2035,6 +2131,8 @@ class SimInterpGUI:
             )
             self.translation_model_var.set(self.config.openai_model)
             self.asr_provider_var.set(self.config.asr_provider)
+            self.scenario_preset_var.set(scenario_label(self.config.scenario_preset))
+            self.terminology_path_var.set(str(self.config.dictionary_path) if self.config.dictionary_path else "")
             if self.config.asr_provider == "dashscope_realtime":
                 self.cloud_asr_model_var.set(self.config.dashscope_asr_model)
                 self.cloud_asr_base_url_var.set(self.config.dashscope_asr_base_url)
@@ -2133,6 +2231,25 @@ class SimInterpGUI:
     def _get_subtitle_max_lines(self) -> int:
         return max(3, min(6, int(self.subtitle_max_lines_var.get())))
 
+    def _on_scenario_preset_selected(self, _event=None) -> None:
+        scenario_key = normalize_scenario_preset(self.scenario_preset_var.get())
+        scenario = scenario_values(scenario_key)
+        self.asr_quality_preset_var.set(scenario.asr_quality_preset)
+        self.vad_pre_roll_ms_var.set(str(scenario.vad_pre_roll_ms))
+        self.vad_end_silence_ms_var.set(str(scenario.vad_end_silence_ms))
+        self.min_segment_seconds_var.set(str(scenario.min_segment_seconds))
+        self.max_segment_seconds_var.set(str(scenario.max_segment_seconds))
+        self.partial_window_seconds_var.set(str(scenario.partial_window_seconds))
+        self.partial_update_interval_ms_var.set(str(scenario.partial_update_interval_ms))
+        self.asr_correction_window_var.set(str(scenario.asr_correction_window))
+        self.asr_correction_max_revisions_var.set(str(scenario.asr_correction_max_revisions))
+        self.final_merge_window_var.set(str(min(5, scenario.correction_window)))
+        if not self.topic_var.get().strip():
+            self.topic_var.set(scenario.topic_hint)
+        self._on_asr_preset_selected()
+        self.partial_window_seconds_var.set(str(scenario.partial_window_seconds))
+        self.partial_update_interval_ms_var.set(str(scenario.partial_update_interval_ms))
+
     def _on_asr_preset_selected(self, _event=None) -> None:
         preset = preset_values(self.asr_quality_preset_var.get())
         self.whisper_model_var.set(preset.whisper_model)
@@ -2140,6 +2257,65 @@ class SimInterpGUI:
         self.whisper_best_of_var.set(str(preset.whisper_best_of))
         self.partial_window_seconds_var.set(str(preset.partial_window_seconds))
         self.partial_update_interval_ms_var.set(str(preset.partial_update_interval_ms))
+
+    def _get_terminology_path(self) -> Path | None:
+        value = self.terminology_path_var.get().strip()
+        if not value:
+            return None
+        return Path(value).expanduser()
+
+    def preview_terminology(self) -> None:
+        path = self._get_terminology_path()
+        self.terminology_preview.delete("1.0", tk.END)
+        if path is None:
+            self.terminology_preview.insert(tk.END, "未配置术语表文件。")
+            return
+        if not path.exists():
+            self.terminology_preview.insert(tk.END, f"术语表文件不存在：{path}")
+            return
+        try:
+            terminology = load_terminology(path)
+        except Exception as error:
+            self.terminology_preview.insert(tk.END, f"术语表读取失败：{error}")
+            return
+
+        lines = [f"文件：{path}", f"映射术语：{len(terminology.mappings)}", f"保留词：{len(terminology.preserve_terms)}", ""]
+        if terminology.mappings:
+            lines.append("映射：")
+            for term, translation in list(terminology.mappings.items())[:40]:
+                lines.append(f"- {term} => {translation}")
+        if terminology.preserve_terms:
+            if terminology.mappings:
+                lines.append("")
+            lines.append("保留：")
+            for term in terminology.preserve_terms[:40]:
+                lines.append(f"- {term}")
+        if terminology.is_empty():
+            lines.append("当前术语表为空。")
+        self.terminology_preview.insert(tk.END, "\n".join(lines))
+
+    def add_terminology_entry(self) -> None:
+        path = self._get_terminology_path()
+        term = self.new_term_var.get().strip()
+        translation = self.new_translation_var.get().strip()
+        if path is None:
+            messagebox.showerror("错误", "请先填写术语表文件路径。")
+            return
+        if not term:
+            messagebox.showerror("错误", "源术语不能为空。")
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            line = f"{term}={translation}" if translation else term
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+            self.config.dictionary_path = path
+            self.new_term_var.set("")
+            self.new_translation_var.set("")
+            self.preview_terminology()
+            self._set_status("术语已加入")
+        except Exception as error:
+            messagebox.showerror("错误", f"加入术语失败：{error}")
 
     def _apply_asr_options(self) -> bool:
         whisper_model = self.whisper_model_var.get().strip()
@@ -2192,6 +2368,15 @@ class SimInterpGUI:
         streaming_asr_enabled = bool(self.streaming_asr_var.get()) and capture_mode == "vad"
         if asr_provider == "dashscope_realtime":
             streaming_asr_enabled = True
+        scenario_key = normalize_scenario_preset(self.scenario_preset_var.get())
+        scenario = scenario_values(scenario_key)
+        terminology_path = self._get_terminology_path()
+        if terminology_path is not None and not terminology_path.exists():
+            self.log_area.insert(tk.END, f"错误：术语表文件不存在：{terminology_path}\n")
+            self.log_area.see(tk.END)
+            return False
+        self.config.scenario_preset = scenario_key
+        self.config.dictionary_path = terminology_path
         self.config.topic = self.topic_var.get().strip()
         self.config.asr_provider = asr_provider
         self.config.asr_quality_preset = self.asr_quality_preset_var.get().strip() or "balanced"
@@ -2225,8 +2410,11 @@ class SimInterpGUI:
         self.config.asr_correction_enabled = bool(self.asr_correction_var.get())
         self.config.asr_correction_window = asr_correction_window
         self.config.asr_correction_max_revisions = asr_correction_max_revisions
+        self.config.correction_window = scenario.correction_window
+        self.config.chunk_history = scenario.chunk_history
+        self.config.max_translation_queue = scenario.max_translation_queue
         mode = "准流式" if streaming_asr_enabled else "文件级"
-        self.asr_mode_var.set(f"ASR：{mode} / {self.config.asr_quality_preset}")
+        self.asr_mode_var.set(f"ASR：{mode} / {scenario.label}")
         return True
 
     def _apply_subtitle_options(self) -> bool:
@@ -2404,6 +2592,7 @@ class SimInterpGUI:
             activeforeground="#ffffff",
         )
         self.input_combo.config(state=tk.DISABLED)
+        self.scenario_preset_combo.config(state=tk.DISABLED)
         self.input_lang_combo.config(state=tk.DISABLED)
         self.target_lang_combo.config(state=tk.DISABLED)
         self.asr_provider_combo.config(state=tk.DISABLED)
@@ -2412,6 +2601,7 @@ class SimInterpGUI:
         self.cloud_asr_base_url_entry.config(state=tk.DISABLED)
         self.translation_model_combo.config(state=tk.DISABLED)
         self.topic_entry.config(state=tk.DISABLED)
+        self.terminology_path_entry.config(state=tk.DISABLED)
         self.whisper_initial_prompt_entry.config(state=tk.DISABLED)
         self.asr_quality_preset_combo.config(state=tk.DISABLED)
         self.pause_threshold_entry.config(state=tk.DISABLED)
@@ -2471,11 +2661,16 @@ class SimInterpGUI:
             client = OpenAI(api_key=self.config.api_key, base_url=self.config.base_url)
             logger.log_text("OpenAI 客户端已初始化。")
             
-            dictionary = load_dictionary(self.config.dictionary_path)
+            terminology = load_terminology(self.config.dictionary_path)
+            dictionary = terminology.mappings
+            if not terminology.is_empty():
+                logger.log_text(
+                    f"术语表已加载：映射 {len(dictionary)} 条，保留词 {len(terminology.preserve_terms)} 条。"
+                )
             self.config.whisper_initial_prompt = build_asr_initial_prompt(
                 user_prompt=self.config.whisper_initial_prompt,
                 topic=self.config.topic,
-                terms=source_terms(dictionary),
+                terms=terminology_source_terms(terminology),
                 max_chars=self.config.whisper_prompt_max_chars,
             )
             if self.config.whisper_initial_prompt:
@@ -2490,7 +2685,7 @@ class SimInterpGUI:
             self._set_status("转录模型已加载")
             logger.log_text("转录模型已加载。")
 
-            translator = build_translator(self.config, client)
+            translator = build_translator(self.config, client, terminology)
 
             self.pipeline = InterpretationPipeline(
                 config=self.config,
@@ -2567,6 +2762,7 @@ class SimInterpGUI:
             activeforeground="#111827",
         )
         self.input_combo.config(state="readonly")
+        self.scenario_preset_combo.config(state="readonly")
         self.input_lang_combo.config(state=tk.NORMAL)
         self.target_lang_combo.config(state=tk.NORMAL)
         self.asr_provider_combo.config(state="readonly")
@@ -2575,6 +2771,7 @@ class SimInterpGUI:
         self.cloud_asr_base_url_entry.config(state=tk.NORMAL)
         self.translation_model_combo.config(state=tk.NORMAL)
         self.topic_entry.config(state=tk.NORMAL)
+        self.terminology_path_entry.config(state=tk.NORMAL)
         self.whisper_initial_prompt_entry.config(state=tk.NORMAL)
         self.asr_quality_preset_combo.config(state="readonly")
         self.pause_threshold_entry.config(state=tk.NORMAL)
