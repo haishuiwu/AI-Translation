@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from ..config import AppConfig
+from ..input_sources import classify_input_source
 from ..logging_utils import RichLogger
-from .devices import classify_input_source
+from .frontend import AudioFrontendState
+from .loopback import LOOPBACK_DEVICE_INDEX, LOOPBACK_SOURCE_NAME, SoundcardLoopbackInput
 from .metrics import AudioMetrics, build_audio_metrics, pcm16_rms, rms_to_dbfs
 from .vad import AudioSegment, VADSegmenter, VoiceActivityDetector
 
@@ -39,6 +41,7 @@ class VADStreamCapture:
         self._noise_dbfs: Optional[float] = None
         self._device_name = ""
         self._source_type = "unknown"
+        self._frontend_state = AudioFrontendState()
 
     def start(self) -> None:
         self._stop_event.clear()
@@ -46,6 +49,7 @@ class VADStreamCapture:
         self._noise_dbfs = None
         self._device_name = ""
         self._source_type = "unknown"
+        self._frontend_state.reset()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -60,6 +64,10 @@ class VADStreamCapture:
             self._segmenter.reset()
 
     def _run(self) -> None:
+        if self._use_loopback_input():
+            self._run_loopback()
+            return
+
         try:
             import pyaudio
         except ImportError as error:  # pragma: no cover - runtime environment
@@ -104,32 +112,7 @@ class VADStreamCapture:
 
             while not self._stop_event.is_set():
                 frame = stream.read(frame_samples, exception_on_overflow=False)
-                if not self.is_active():
-                    self.reset()
-                    continue
-                if self.on_frame is not None:
-                    try:
-                        self.on_frame(frame)
-                    except Exception as error:  # pragma: no cover - runtime safety
-                        self.logger.log_exception(error)
-                is_speech = detector.is_speech(frame)
-                if not is_speech:
-                    self._update_noise_floor(frame)
-                for segment in self._segmenter.process_frame(frame, speech=is_speech):
-                    self._handle_segment(segment)
-                self._log_audio_metrics(
-                    build_audio_metrics(
-                        frame,
-                        is_speech=is_speech,
-                        segment_ms=self._segmenter.current_segment_ms,
-                        frame_ms=self.frame_duration_ms,
-                        noise_dbfs=self._noise_dbfs,
-                        sample_rate=self.sample_rate,
-                        channels=self.channels,
-                        device_name=self._device_name,
-                        source_type=self._source_type,
-                    )
-                )
+                self._process_capture_frame(frame, detector)
         except Exception as error:  # pragma: no cover - runtime safety
             self.logger.log_exception(error)
         finally:
@@ -141,6 +124,92 @@ class VADStreamCapture:
                     pass
             audio.terminate()
             self.logger.log_panel("VAD capture stopped.", "ACTION", "magenta3")
+
+    def _run_loopback(self) -> None:
+        detector = self._build_detector()
+        if detector.fallback_reason:
+            self.logger.log_panel(detector.fallback_reason, "VAD", "yellow")
+        frame_samples = int(self.sample_rate * self.frame_duration_ms / 1000)
+        loopback = SoundcardLoopbackInput(frame_samples=frame_samples)
+        self._device_name = LOOPBACK_SOURCE_NAME
+        self._source_type = "loopback"
+
+        def _on_loopback_frame(frame: bytes) -> None:
+            try:
+                self._device_name = loopback.device_name or LOOPBACK_SOURCE_NAME
+                self._process_capture_frame(frame, detector)
+            except Exception as error:  # pragma: no cover - runtime safety
+                self.logger.log_exception(error)
+
+        try:
+            loopback.start(_on_loopback_frame)
+            self.logger.log_panel(
+                f"Loopback capture started ({self.sample_rate} Hz mono PCM).",
+                "ACTION",
+                "green1",
+            )
+            while not self._stop_event.is_set():
+                if loopback.error is not None:
+                    raise loopback.error
+                time.sleep(0.05)
+        except Exception as error:  # pragma: no cover - runtime backend safety
+            self.logger.log_exception(error)
+        finally:
+            loopback.stop(timeout=1.0)
+            self.logger.log_panel("Loopback capture stopped.", "ACTION", "magenta3")
+
+    def _build_detector(self) -> VoiceActivityDetector:
+        detector = VoiceActivityDetector(
+            engine=self.config.vad_engine,
+            aggressiveness=self.config.vad_aggressiveness,
+            sample_rate=self.sample_rate,
+            sample_width=self.sample_width,
+        )
+        self._segmenter = VADSegmenter(
+            detector=detector,
+            frame_duration_ms=self.frame_duration_ms,
+            pre_roll_ms=self.config.vad_pre_roll_ms,
+            end_silence_ms=self.config.vad_end_silence_ms,
+            min_segment_ms=int(self.config.min_segment_seconds * 1000),
+            max_segment_ms=int(self.config.max_segment_seconds * 1000),
+        )
+        return detector
+
+    def _process_capture_frame(self, frame: bytes, detector: VoiceActivityDetector) -> None:
+        if not self.is_active():
+            self.reset()
+            return
+        if self.on_frame is not None:
+            try:
+                self.on_frame(frame)
+            except Exception as error:  # pragma: no cover - runtime safety
+                self.logger.log_exception(error)
+        is_speech = detector.is_speech(frame)
+        if not is_speech:
+            self._update_noise_floor(frame)
+        assert self._segmenter is not None
+        for segment in self._segmenter.process_frame(frame, speech=is_speech):
+            self._handle_segment(segment)
+        metrics = self._frontend_state.update(
+            build_audio_metrics(
+                frame,
+                is_speech=is_speech,
+                segment_ms=self._segmenter.current_segment_ms,
+                frame_ms=self.frame_duration_ms,
+                noise_dbfs=self._noise_dbfs,
+                sample_rate=self.sample_rate,
+                channels=self.channels,
+                device_name=self._device_name,
+                source_type=self._source_type,
+            )
+        )
+        self._log_audio_metrics(metrics)
+
+    def _use_loopback_input(self) -> bool:
+        return (
+            getattr(self.config, "input_source_mode", "device") == "loopback"
+            or getattr(self.config, "input_device_index", None) == LOOPBACK_DEVICE_INDEX
+        )
 
     def _load_device_info(self, audio) -> None:
         try:

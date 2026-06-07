@@ -20,7 +20,9 @@ from .audio.devices import (
     output_target_label,
     source_type_label,
 )
+from .audio.loopback import LOOPBACK_DEVICE_INDEX, LOOPBACK_SOURCE_NAME, detect_loopback_availability
 from .audio.metrics import AudioMetrics, PipelineMetrics, build_audio_metrics, pcm16_rms, rms_to_dbfs
+from .audio.frontend import AudioFrontendState
 from .asr_presets import ASR_QUALITY_PRESETS, preset_values
 from .demo import apply_realtime_demo_settings, apply_voice_demo_settings
 from .pipeline import InterpretationPipeline
@@ -114,13 +116,16 @@ class GuiLogger(RichLogger):
         source_text = kwargs.get("source_text", self.last_transcript)
         segment_id = kwargs.get("segment_id", "")
         status = kwargs.get("status", "translated")
+        version = max(1, int(kwargs.get("version", 1)))
+        stability = str(kwargs.get("stability", "") or "")
+        locked = bool(kwargs.get("locked", False))
         if translated is None and args:
             translated = args[0]
         translated = str(translated or "")
         super().log_text(f"Translated: {translated}")
         action = "update" if status in {"partial", "final", "revised"} and segment_id else "append"
         if self.subtitle_enabled_getter():
-            self.subtitle_callback(action, segment_id, source_text, translated, status)
+            self._emit_subtitle_callback(action, segment_id, source_text, translated, status, version, stability, locked)
             if status == "partial":
                 self.status_callback("临时字幕已更新")
             elif status == "final":
@@ -143,6 +148,9 @@ class GuiLogger(RichLogger):
         source_text: str,
         translated_text: str,
         status: str,
+        version: int = 1,
+        stability: str = "",
+        locked: bool = False,
         revision_type: str = "translation",
         previous_source_text: str = "",
         previous_translated_text: str = "",
@@ -150,7 +158,16 @@ class GuiLogger(RichLogger):
     ) -> None:
         super().log_text(f"Revised: {translated_text}")
         if self.subtitle_enabled_getter():
-            self.subtitle_callback("update", segment_id, source_text, translated_text, status)
+            self._emit_subtitle_callback(
+                "update",
+                segment_id,
+                source_text,
+                translated_text,
+                status,
+                version,
+                stability,
+                locked,
+            )
         self.revision_callback(
             {
                 "segment_id": segment_id,
@@ -160,10 +177,46 @@ class GuiLogger(RichLogger):
                 "previous_translated_text": previous_translated_text,
                 "revised_translated_text": translated_text,
                 "revised_at": revised_at,
+                "locked": "true" if locked else "",
             }
         )
         self.status_callback("最近字幕已自动修正")
         self._append_text(self.log_widget, f"修正: {translated_text}\n")
+
+    def _emit_subtitle_callback(
+        self,
+        action: str,
+        segment_id: str,
+        source_text: str,
+        translated_text: str,
+        status: str,
+        version: int,
+        stability: str = "",
+        locked: bool = False,
+    ) -> None:
+        try:
+            self.subtitle_callback(
+                action,
+                segment_id,
+                source_text,
+                translated_text,
+                status,
+                version=version,
+                stability=stability,
+                locked=locked,
+            )
+        except TypeError:
+            try:
+                self.subtitle_callback(
+                    action,
+                    segment_id,
+                    source_text,
+                    translated_text,
+                    status,
+                    version=version,
+                )
+            except TypeError:
+                self.subtitle_callback(action, segment_id, source_text, translated_text, status)
 
     def log_terminology_hits(
         self,
@@ -255,7 +308,7 @@ class SimInterpGUI:
         self.speech_state_var = tk.StringVar(value="人声：等待检测")
         self.segment_state_var = tk.StringVar(value="片段：0.0s")
         self.latency_state_var = tk.StringVar(value="耗时：等待数据")
-        self.queue_state_var = tk.StringVar(value="队列：0 / 0 / 0")
+        self.queue_state_var = tk.StringVar(value="队列：音频 0 / 识别 0 / 翻译 0 / 策略 normal")
         self.asr_mode_var = tk.StringVar(value="ASR：等待启动")
         self.language_state_var = tk.StringVar(value=self._language_status_text())
         self.subtitle_language_var = tk.StringVar(value=self._subtitle_language_text())
@@ -296,9 +349,22 @@ class SimInterpGUI:
         )
         
         self.input_devices, self.output_devices = enumerate_devices()
+        self.loopback_availability = detect_loopback_availability()
+        if bool(getattr(self.config, "enable_loopback_input", False)) and self.loopback_availability.available:
+            self.input_devices.append(
+                AudioDevice(
+                    LOOPBACK_DEVICE_INDEX,
+                    LOOPBACK_SOURCE_NAME,
+                    self.loopback_availability.pcm_format.channels,
+                    self.loopback_availability.pcm_format.sample_rate,
+                    "loopback",
+                )
+            )
         self.input_device_state_var.set(self._device_status_text())
         self._is_testing_microphone = False
         self._is_testing_tts = False
+        self._last_realtime_strategy = "normal"
+        self._last_calibration_metrics: AudioMetrics | None = None
         self._configure_styles()
 
         header = tk.Frame(self.root, bg="#102a43", height=74, bd=0, highlightthickness=1, highlightbackground="#0b1f33")
@@ -549,11 +615,17 @@ class SimInterpGUI:
         flat_button(subtitle_header, "回到最新", self.scroll_subtitles_to_latest, active="#dbeafe").grid(
             row=0, column=3, sticky="e", padx=(4, 0)
         )
-        flat_button(subtitle_header, "复制", self.copy_subtitles, active="#dbeafe").grid(
+        flat_button(subtitle_header, "锁定", self.lock_latest_subtitle, fg="#92400e", active="#fef3c7").grid(
             row=0, column=4, sticky="e", padx=(4, 0)
         )
-        flat_button(subtitle_header, "加入术语", self.add_current_subtitle_term, fg="#0f766e", active="#ccfbf1").grid(
+        flat_button(subtitle_header, "解锁", self.unlock_latest_subtitle, fg="#92400e", active="#fef3c7").grid(
             row=0, column=5, sticky="e", padx=(4, 0)
+        )
+        flat_button(subtitle_header, "复制", self.copy_subtitles, active="#dbeafe").grid(
+            row=0, column=6, sticky="e", padx=(4, 0)
+        )
+        flat_button(subtitle_header, "加入术语", self.add_current_subtitle_term, fg="#0f766e", active="#ccfbf1").grid(
+            row=0, column=7, sticky="e", padx=(4, 0)
         )
         self.subtitle_area = scrolledtext.ScrolledText(
             subtitle_card,
@@ -571,9 +643,12 @@ class SimInterpGUI:
         self.subtitle_area.tag_configure("placeholder", foreground="#94a3b8")
         self.subtitle_area.tag_configure("subtitle_source", foreground="#9fb3c8", font=("", max(7, self.config.subtitle_font_size - 2)))
         self.subtitle_area.tag_configure("subtitle_partial", foreground="#7dd3fc")
+        self.subtitle_area.tag_configure("subtitle_unstable", foreground="#7dd3fc")
         self.subtitle_area.tag_configure("subtitle_final", foreground="#f8fafc")
         self.subtitle_area.tag_configure("subtitle_translated", foreground="#f8fafc")
+        self.subtitle_area.tag_configure("subtitle_stable", foreground="#dcfce7")
         self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#7c2d12")
+        self.subtitle_area.tag_configure("subtitle_locked", foreground="#fef3c7", background="#713f12")
         self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
         self.subtitle_area.bind("<MouseWheel>", self._on_subtitle_mousewheel, add="+")
         self.subtitle_area.bind("<Button-4>", self._on_subtitle_mousewheel, add="+")
@@ -809,7 +884,7 @@ class SimInterpGUI:
         actions.grid(row=0, column=2, padx=18, pady=9, sticky="e")
         self.mic_test_btn = tk.Button(
             actions,
-            text="测试麦克风",
+            text="输入校准",
             command=self.start_microphone_test,
             bg="#eff6ff",
             fg="#1e3a8a",
@@ -1121,7 +1196,7 @@ class SimInterpGUI:
             self.input_combo.current(0)
         self.input_combo.bind(
             "<<ComboboxSelected>>",
-            lambda _event: self.input_device_state_var.set(self._device_status_text()),
+            self._on_input_device_selected,
         )
         self.input_device_state_var.set(self._device_status_text())
         add_field(device_card, device_row, "输入设备", self.input_combo)
@@ -2818,6 +2893,9 @@ class SimInterpGUI:
             return f"设备：{metrics.device_name} / {metrics.sample_rate}Hz / {metrics.channels}ch / {source_label}"
         device = self._selected_input_device()
         if device is None:
+            availability = getattr(self, "loopback_availability", None)
+            if availability is not None and not availability.available:
+                return f"设备：未检测到输入设备 / {availability.reason}"
             return "设备：未检测到输入设备"
         source_label = source_type_label(device.source_type)
         sample_rate = f"{device.default_sample_rate}Hz" if device.default_sample_rate else "采样率未知"
@@ -2831,6 +2909,7 @@ class SimInterpGUI:
             "high": "偏高",
             "clipping": "过载",
             "noisy": "噪声高",
+            "unstable": "不稳定",
             "waiting": "等待",
         }.get(quality, "等待")
 
@@ -2874,13 +2953,18 @@ class SimInterpGUI:
             self.latency_state_var.set(latency_text)
             if metrics.total_ms is not None:
                 self.header_latency_var.set(f"延迟：{metrics.total_ms / 1000:.1f}s")
+            strategy = metrics.realtime_strategy or snapshot.realtime_strategy
             self.queue_state_var.set(
-                "队列：音频 {audio} / 识别 {transcript} / 翻译 {translation}".format(
+                "队列：音频 {audio} / 识别 {transcript} / 翻译 {translation} / 策略 {strategy}".format(
                     audio=metrics.audio_queue,
                     transcript=metrics.transcription_queue,
                     translation=metrics.translation_queue,
+                    strategy=strategy,
                 )
             )
+            if strategy and strategy != self._last_realtime_strategy:
+                self._last_realtime_strategy = strategy
+                self.status_var.set(f"实时策略：{strategy}")
             if metrics.asr_status:
                 self.asr_health_var.set(f"ASR：{metrics.asr_status}")
             if metrics.translation_status:
@@ -2917,7 +3001,8 @@ class SimInterpGUI:
         self.speech_state_var.set("VAD：等待检测")
         self.segment_state_var.set("片段：0.0s")
         self.latency_state_var.set("耗时：等待数据")
-        self.queue_state_var.set("队列：0 / 0 / 0")
+        self._last_realtime_strategy = "normal"
+        self.queue_state_var.set("队列：音频 0 / 识别 0 / 翻译 0 / 策略 normal")
         self.asr_mode_var.set("ASR：等待启动")
         self.language_state_var.set(self._language_status_text())
         self.subtitle_language_var.set(self._subtitle_language_text())
@@ -2985,13 +3070,13 @@ class SimInterpGUI:
 
     def start_microphone_test(self) -> None:
         if self.pipeline is not None:
-            self._set_status("监听运行中，停止后可单独测试麦克风")
+            self._set_status("监听运行中，停止后可单独输入校准")
             return
         if self._is_testing_microphone:
             return
         self._is_testing_microphone = True
-        self.mic_test_btn.config(state=tk.DISABLED, text="测试中")
-        self._set_status("正在测试输入音频...")
+        self.mic_test_btn.config(state=tk.DISABLED, text="校准中")
+        self._set_status("正在校准输入音频...")
         threading.Thread(target=self._microphone_test_worker, daemon=True).start()
 
     def _microphone_test_worker(self) -> None:
@@ -3008,6 +3093,7 @@ class SimInterpGUI:
             channels = 1
             frame_ms = 30
             frame_samples = int(sample_rate * frame_ms / 1000)
+            frontend_state = AudioFrontendState(window_seconds=self._calibration_seconds())
             audio = pyaudio.PyAudio()
             stream = audio.open(
                 format=pyaudio.paInt16,
@@ -3018,14 +3104,15 @@ class SimInterpGUI:
                 frames_per_buffer=frame_samples,
             )
             noise_dbfs = None
-            deadline = time.monotonic() + 2.5
+            final_metrics = None
+            deadline = time.monotonic() + self._calibration_seconds()
             while time.monotonic() < deadline:
                 frame = stream.read(frame_samples, exception_on_overflow=False)
                 current_dbfs = rms_to_dbfs(pcm16_rms(frame))
                 is_speech = current_dbfs > -45
                 if not is_speech and current_dbfs > -90:
                     noise_dbfs = current_dbfs if noise_dbfs is None else noise_dbfs * 0.85 + current_dbfs * 0.15
-                self._on_audio_metrics(
+                final_metrics = frontend_state.update(
                     build_audio_metrics(
                         frame,
                         is_speech=is_speech,
@@ -3038,10 +3125,13 @@ class SimInterpGUI:
                         source_type=source_type,
                     )
                 )
-            self._set_status("麦克风测试完成")
+                self._on_audio_metrics(final_metrics)
+            if final_metrics is None:
+                raise RuntimeError("未采集到有效输入帧")
+            self.root.after(0, lambda metrics=final_metrics: self._finish_input_calibration(metrics))
         except Exception as error:
-            self._set_status(f"麦克风测试失败：{error}")
-            self.root.after(0, lambda: messagebox.showerror("错误", f"麦克风测试失败：{error}"))
+            self._set_status(f"输入校准失败：{error}")
+            self.root.after(0, lambda: messagebox.showerror("错误", f"输入校准失败：{error}"))
         finally:
             if stream is not None:
                 try:
@@ -3053,8 +3143,61 @@ class SimInterpGUI:
                 audio.terminate()
             def _restore_button():
                 self._is_testing_microphone = False
-                self.mic_test_btn.config(state=tk.NORMAL, text="测试麦克风")
+                self.mic_test_btn.config(state=tk.NORMAL, text="输入校准")
             self.root.after(0, _restore_button)
+
+    def _calibration_seconds(self) -> float:
+        return max(3.0, min(5.0, float(getattr(self.config, "audio_calibration_seconds", 3.0))))
+
+    def _finish_input_calibration(self, metrics: AudioMetrics) -> None:
+        self._last_calibration_metrics = metrics
+        summary = self._calibration_status_text(metrics)
+        self._set_status(f"输入校准完成：{summary}")
+        if self._should_warn_audio_quality(metrics):
+            messagebox.showwarning("输入质量风险", self._calibration_risk_message(metrics))
+
+    def _calibration_status_text(self, metrics: AudioMetrics) -> str:
+        quality = self._quality_label(metrics.quality)
+        return f"{quality}，{metrics.dbfs:.1f} dBFS，{source_type_label(metrics.source_type)}"
+
+    def _should_warn_audio_quality(self, metrics: AudioMetrics | None) -> bool:
+        if metrics is None:
+            return False
+        return metrics.quality in {"silent", "low", "high", "clipping", "noisy", "unstable"}
+
+    def _calibration_risk_message(self, metrics: AudioMetrics) -> str:
+        quality_messages = {
+            "silent": "未检测到有效输入，请检查输入设备、会议/视频播放状态或系统音量。",
+            "low": "输入音量过低，ASR 可能漏字或延迟变高。",
+            "high": "输入音量偏高，建议降低播放或麦克风增益。",
+            "clipping": "检测到削波过载，请降低输入音量后再开始。",
+            "noisy": "背景噪声偏高，ASR 准确率可能明显下降。",
+            "unstable": "输入音量波动较大，建议固定声源或改用更稳定的输入。",
+        }
+        source_type = metrics.source_type
+        source_message = {
+            "microphone": "当前输入是麦克风；如果目标声音来自电脑，建议改用系统混音、虚拟声卡或 loopback。",
+            "system": "当前输入是系统混音，请确认目标应用正在播放且系统音量适中。",
+            "virtual": "当前输入是虚拟声卡，请确认音频路由已接到该虚拟输入。",
+            "loopback": "当前输入是系统回放，请确认目标应用正在播放。",
+        }.get(source_type, "请确认当前选择的输入设备能采集目标声音。")
+        return f"{quality_messages.get(metrics.quality, '输入质量存在风险。')}\n\n{source_message}\n\n仍可继续启动，但建议先修正输入质量。"
+
+    def _confirm_calibration_before_start(self) -> bool:
+        if not bool(getattr(self.config, "audio_quality_warning_enabled", True)):
+            return True
+        metrics = getattr(self, "_last_calibration_metrics", None)
+        if not self._should_warn_audio_quality(metrics):
+            return True
+        assert metrics is not None
+        confirmed = messagebox.askyesno(
+            "输入质量风险",
+            f"{self._calibration_risk_message(metrics)}\n\n仍然开始监听吗？",
+        )
+        if not confirmed:
+            self._set_status("已取消启动：请先完成输入校准或调整音频")
+            return False
+        return True
 
     def start_tts_test(self) -> None:
         if self.pipeline is not None:
@@ -3183,9 +3326,12 @@ class SimInterpGUI:
         self.subtitle_area.configure(font=("", font_size))
         self.subtitle_area.tag_configure("subtitle_source", foreground="#9fb3c8", font=("", source_font_size))
         self.subtitle_area.tag_configure("subtitle_partial", foreground="#7dd3fc")
+        self.subtitle_area.tag_configure("subtitle_unstable", foreground="#7dd3fc")
         self.subtitle_area.tag_configure("subtitle_final", foreground="#f7f3e8")
         self.subtitle_area.tag_configure("subtitle_translated", foreground="#f7f3e8")
+        self.subtitle_area.tag_configure("subtitle_stable", foreground="#dcfce7")
         self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#7c2d12")
+        self.subtitle_area.tag_configure("subtitle_locked", foreground="#fef3c7", background="#713f12")
 
     def _subtitle_is_near_bottom(self) -> bool:
         if not hasattr(self, "subtitle_area"):
@@ -3618,6 +3764,89 @@ class SimInterpGUI:
         self._apply_presentation_mode()
         return True
 
+    def _latest_subtitle_entry(self):
+        entries = self.subtitle_buffer.entries()
+        for entry in reversed(entries):
+            if entry.segment_id and entry.status != "partial" and entry.translated_text.strip():
+                return entry
+        for entry in reversed(entries):
+            if entry.segment_id and entry.translated_text.strip():
+                return entry
+        return None
+
+    def _on_input_device_selected(self, _event=None) -> None:
+        self._last_calibration_metrics = None
+        self.input_device_state_var.set(self._device_status_text())
+
+    def _segment_by_id(self, segment_id: str):
+        if self.pipeline is None:
+            return None
+        for segment in self.pipeline.segment_store.entries():
+            if segment.segment_id == segment_id:
+                return segment
+        return None
+
+    def _sync_subtitle_from_segment(self, segment) -> None:
+        self.subtitle_buffer.update(
+            segment.segment_id,
+            segment.source_text,
+            segment.translated_text,
+            segment.status,
+            version=segment.version,
+            stability=segment.stability,
+            locked=segment.locked,
+        )
+        self._subtitle_render_signature = None
+        self._render_subtitles()
+
+    def lock_latest_subtitle(self) -> None:
+        self._set_latest_subtitle_lock_state(True)
+
+    def unlock_latest_subtitle(self) -> None:
+        self._set_latest_subtitle_lock_state(False)
+
+    def _set_latest_subtitle_lock_state(self, locked: bool) -> None:
+        if self.pipeline is None:
+            self._set_status("当前没有运行中的会话，无法锁定字幕")
+            return
+        entry = self._latest_subtitle_entry()
+        if entry is None:
+            self._set_status("没有可锁定的字幕")
+            return
+        operation = self.pipeline.segment_store.lock if locked else self.pipeline.segment_store.unlock
+        if not operation(entry.segment_id):
+            self._set_status("没有找到对应字幕片段")
+            return
+        segment = self._segment_by_id(entry.segment_id)
+        if segment is None:
+            self._set_status("没有找到对应字幕片段")
+            return
+        self._sync_subtitle_from_segment(segment)
+        self._record_subtitle_lock_notice(segment, locked)
+        self._set_status(f"已{'锁定' if locked else '解锁'}当前字幕：{segment.segment_id}")
+
+    def _record_subtitle_lock_notice(self, segment, locked: bool) -> None:
+        if not hasattr(self, "revision_records"):
+            return
+        self.revision_records.append(
+            {
+                "segment_id": segment.segment_id,
+                "revision_type": "lock" if locked else "unlock",
+                "previous_source_text": segment.source_text,
+                "revised_source_text": segment.source_text,
+                "previous_translated_text": segment.translated_text,
+                "revised_translated_text": segment.translated_text,
+                "revised_at": "刚刚",
+                "locked": "true" if locked else "",
+                "locked_skip": "true" if locked else "",
+            }
+        )
+        self.revision_records = self.revision_records[-50:]
+        if hasattr(self, "revision_summary_var"):
+            self._update_showcase_summary()
+        if hasattr(self, "revision_area"):
+            self._render_revisions()
+
     def open_subtitle_window(self):
         if self._current_presentation_mode_code() == "voice_only":
             self._set_status("仅语音模式不打开字幕窗")
@@ -3874,12 +4103,21 @@ class SimInterpGUI:
         self._update_showcase_summary()
 
     def _update_showcase_summary(self) -> None:
-        source_revisions = sum(1 for record in self.revision_records if record.get("revision_type") == "source")
+        revision_records = getattr(self, "revision_records", [])
+        actual_revisions = [
+            record for record in revision_records if record.get("revision_type") not in {"lock", "unlock"}
+        ]
+        source_revisions = sum(1 for record in actual_revisions if record.get("revision_type") == "source")
         translation_revisions = sum(
-            1 for record in self.revision_records if record.get("revision_type") != "source"
+            1 for record in actual_revisions if record.get("revision_type") != "source"
         )
-        recent_terms = "、".join(self.terminology_hit_terms[-3:])
-        summary = f"修正 {len(self.revision_records)}（原{source_revisions}/译{translation_revisions}） · 术语 {self.terminology_hit_total}"
+        recent_terms = "、".join(getattr(self, "terminology_hit_terms", [])[-3:])
+        terminology_hit_total = getattr(self, "terminology_hit_total", 0)
+        summary = f"修正 {len(actual_revisions)}（原{source_revisions}/译{translation_revisions}） · 术语 {terminology_hit_total}"
+        if hasattr(self, "subtitle_buffer"):
+            locked_count = sum(1 for entry in self.subtitle_buffer.entries() if entry.locked)
+            if locked_count:
+                summary += f" · 锁定 {locked_count}"
         if recent_terms:
             if len(recent_terms) > 36:
                 recent_terms = recent_terms[:35].rstrip() + "..."
@@ -3895,7 +4133,14 @@ class SimInterpGUI:
             if index:
                 self.revision_area.insert(tk.END, "\n")
             revision_type = record.get("revision_type", "translation")
-            title = "原文修正" if revision_type == "source" else "译文修正"
+            if revision_type == "lock":
+                title = "字幕锁定"
+            elif revision_type == "unlock":
+                title = "解除锁定"
+            elif revision_type == "source":
+                title = "原文修正"
+            else:
+                title = "译文修正"
             revised_at = record.get("revised_at") or "刚刚"
             segment_id = record.get("segment_id", "")
             self.revision_area.insert(
@@ -3907,6 +4152,16 @@ class SimInterpGUI:
             revised_source = record.get("revised_source_text", "")
             previous_translation = record.get("previous_translated_text", "")
             revised_translation = record.get("revised_translated_text", "")
+            if revision_type in {"lock", "unlock"}:
+                if revision_type == "lock":
+                    self.revision_area.insert(tk.END, "已锁定，跳过自动修正。\n", "revision_after")
+                else:
+                    self.revision_area.insert(tk.END, "已解除锁定，可继续自动修正。\n", "revision_after")
+                if revised_source:
+                    self.revision_area.insert(tk.END, f"原文：{revised_source}\n", "revision_before")
+                if revised_translation:
+                    self.revision_area.insert(tk.END, f"译文：{revised_translation}\n", "revision_after")
+                continue
             if previous_source and previous_source != revised_source:
                 source_diff = build_inline_diff(previous_source, revised_source)
                 self._insert_revision_diff_line("原文前：", source_diff.before, "revision_before", "revision_diff_before")
@@ -3970,6 +4225,9 @@ class SimInterpGUI:
         source_text: str,
         translated_text: str,
         status: str = "translated",
+        version: int = 1,
+        stability: str | None = None,
+        locked: bool | None = None,
         *,
         session_version: int | None = None,
     ) -> None:
@@ -3982,9 +4240,25 @@ class SimInterpGUI:
             if session_version is not None and session_version != self._subtitle_session_version:
                 return
             if action == "update":
-                self.subtitle_buffer.update(segment_id, source_text, translated_text, status)
+                self.subtitle_buffer.update(
+                    segment_id,
+                    source_text,
+                    translated_text,
+                    status,
+                    version=version,
+                    stability=stability,
+                    locked=locked,
+                )
             else:
-                self.subtitle_buffer.append(segment_id, source_text, translated_text, status)
+                self.subtitle_buffer.append(
+                    segment_id,
+                    source_text,
+                    translated_text,
+                    status,
+                    version=version,
+                    stability=stability,
+                    locked=locked,
+                )
             self._render_subtitles()
         self.root.after(0, _update)
 
@@ -4029,11 +4303,21 @@ class SimInterpGUI:
         self.subtitle_window.update()
 
     def start_listening(self):
+        if not self.input_devices:
+            messagebox.showerror("错误", "未检测到可用输入设备，请连接麦克风或选择系统/虚拟输入。")
+            self._set_status("未检测到可用输入设备")
+            return
         # Update config from UI first (Main Thread)
         input_val = self.input_combo.get()
         input_idx = self._get_device_index(input_val) if input_val else None
+        selected_loopback = input_idx == LOOPBACK_DEVICE_INDEX
+        if selected_loopback and not self.loopback_availability.available:
+            messagebox.showerror("错误", f"Loopback 不可用：{self.loopback_availability.reason}")
+            self._set_status("Loopback 不可用")
+            return
         
         self.config.input_device_index = input_idx
+        self.config.input_source_mode = "loopback" if selected_loopback else "device"
         self.config.input_language = self._current_input_language_code()
         self.config.translation_language = self._current_target_language_code()
         self._refresh_language_display()
@@ -4043,6 +4327,12 @@ class SimInterpGUI:
         self._apply_presentation_mode()
         if not self._apply_asr_options():
             return
+        if selected_loopback:
+            self.config.input_device_index = LOOPBACK_DEVICE_INDEX
+            self.config.input_source_mode = "loopback"
+            self.config.audio_capture_mode = "vad"
+            self.config.vad_enabled = True
+            self.config.whisper_internal_vad = False
         if not self._apply_tts_options():
             return
         try:
@@ -4051,6 +4341,8 @@ class SimInterpGUI:
             self.log_area.insert(tk.END, "错误：停顿阈值格式无效。\n")
             return
         if not self._apply_subtitle_options():
+            return
+        if not self._confirm_calibration_before_start():
             return
 
         # Disable inputs immediately to prevent multiple clicks
@@ -4135,13 +4427,26 @@ class SimInterpGUI:
             # Note: GuiLogger uses root.after so it's thread-safe
             subtitle_session_version = self._subtitle_session_version
 
-            def subtitle_callback(action, segment_id, source_text, translated_text, status):
+            def subtitle_callback(
+                action,
+                segment_id,
+                source_text,
+                translated_text,
+                status,
+                *,
+                version: int = 1,
+                stability: str | None = None,
+                locked: bool | None = None,
+            ):
                 self._on_subtitle_entry(
                     action,
                     segment_id,
                     source_text,
                     translated_text,
                     status,
+                    version=version,
+                    stability=stability,
+                    locked=locked,
                     session_version=subtitle_session_version,
                 )
 
@@ -4276,7 +4581,7 @@ class SimInterpGUI:
         self.is_paused = False
         self._reset_metrics_display()
         self.start_btn.config(state=tk.NORMAL, bg="#2563eb", fg="#ffffff")
-        self.mic_test_btn.config(state=tk.NORMAL, text="测试麦克风")
+        self.mic_test_btn.config(state=tk.NORMAL, text="输入校准")
         self.demo_start_btn.config(state=tk.NORMAL)
         self.voice_demo_start_btn.config(state=tk.NORMAL)
         self._set_pause_disabled()

@@ -7,6 +7,7 @@ from typing import Any, Sequence
 from openai import OpenAI
 
 from ..dictionary import TranslationTerminology, format_terminology_for_prompt
+from ..events import STATUS_FINAL, STATUS_PARTIAL
 from ..languages import language_prompt_name
 from ..openai_models import RESPONSES_ONLY_MODELS
 from ..scenario_presets import scenario_values
@@ -28,8 +29,18 @@ class OpenAITranslator:
         previous_chunks: Sequence[str],
         topic: str,
         source_language: str = "",
+        translation_status: str = STATUS_FINAL,
+        merge_candidates: Sequence[str] = (),
     ) -> str:
-        user_prompt = self._build_prompt(sentence, target_language, previous_chunks, topic, source_language)
+        user_prompt = self._build_prompt(
+            sentence,
+            target_language,
+            previous_chunks,
+            topic,
+            source_language,
+            translation_status=translation_status,
+            merge_candidates=merge_candidates,
+        )
         if self.model in RESPONSES_ONLY_MODELS:
             return self._translate_with_responses(user_prompt)
         return self._translate_with_chat_completions(user_prompt)
@@ -77,29 +88,40 @@ class OpenAITranslator:
         previous_chunks: Sequence[str],
         topic: str,
         source_language: str = "",
+        translation_status: str = STATUS_FINAL,
+        merge_candidates: Sequence[str] = (),
     ) -> str:
         previous_context = "\n".join(chunk for chunk in previous_chunks if chunk).strip()
         if not previous_context:
             previous_context = "None"
+        merge_context = "\n".join(chunk for chunk in merge_candidates if chunk).strip() or "None"
         topic_line = topic or "General conversation"
         terminology_rules = format_terminology_for_prompt(self.terminology)
         source_name = language_prompt_name(source_language or self.source_language)
         target_name = language_prompt_name(target_language)
+        mode = _translation_mode_label(translation_status)
         return (
             "Translate the following sentence from {source_language} into {target_language}. "
             "If the source language is automatic detection, infer it from the sentence. "
+            "Translation Mode tells you whether this is a temporary partial translation or a final stable translation. "
+            "For final stable translation, use Previous Stable Context for continuity. "
+            "If Merge Candidates are provided, use them only to understand whether this short source fragment continues the previous idea. "
             "You must output ONLY the translation. Do not include any notes, explanations, or the original text.\n\n"
+            "Translation Mode: {mode}\n"
             "Source Language: {source_language}\n"
             "Target Language: {target_language}\n"
             "Sentence: {sentence}\n"
-            "Previous Chunks: {previous}\n"
+            "Previous Stable Context: {previous}\n"
+            "Merge Candidates: {merge_candidates}\n"
             "Topic: {topic}\n"
             "Terminology Rules:\n{terminology}"
         ).format(
+            mode=mode,
             source_language=source_name,
             target_language=target_name,
             sentence=sentence,
             previous=previous_context,
+            merge_candidates=merge_context,
             topic=topic_line,
             terminology=terminology_rules,
         )
@@ -417,3 +439,12 @@ class OpenAITranslator:
                 texts.extend(OpenAITranslator._collect_text_blocks(item))
             return texts
         return []
+
+
+def _translation_mode_label(status: str) -> str:
+    normalized = str(status or STATUS_FINAL).strip()
+    if normalized == STATUS_FINAL:
+        return "final stable translation"
+    if normalized in {STATUS_PARTIAL, "translation_partial"}:
+        return "temporary partial translation"
+    return normalized

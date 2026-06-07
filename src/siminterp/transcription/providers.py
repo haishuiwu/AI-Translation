@@ -14,18 +14,13 @@ from typing import Any, Callable, Optional, Protocol
 from openai import OpenAI
 
 from ..config import AppConfig
+from ..events import ASRStreamEvent, STABILITY_STABILIZING, STABILITY_UNSTABLE, STATUS_FINAL, STATUS_PARTIAL
 from ..languages import asr_language_code
 from ..stability import ASRProviderError, ProviderHealth, friendly_error_message
 from .engines import FasterWhisperTranscriber, Transcriber, WhisperCppTranscriber
 
 
-@dataclass(frozen=True, slots=True)
-class ASREvent:
-    text: str
-    status: str
-    segment_id: str = ""
-    received_at: float = 0.0
-    asr_ms: float = 0.0
+ASREvent = ASRStreamEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,7 +353,7 @@ class DashScopeRealtimeTranscriber:
                 if text:
                     self._emit_transcript(
                         text=text,
-                        status="partial",
+                        status=STATUS_PARTIAL,
                         segment_id=item_id,
                         received_at=started_at.get(item_id, time.monotonic()),
                     )
@@ -368,7 +363,7 @@ class DashScopeRealtimeTranscriber:
                 if text:
                     self._emit_transcript(
                         text=text,
-                        status="final",
+                        status=STATUS_FINAL,
                         segment_id=item_id,
                         received_at=started_at.pop(item_id, time.monotonic()),
                     )
@@ -383,14 +378,18 @@ class DashScopeRealtimeTranscriber:
     def _emit_transcript(self, *, text: str, status: str, segment_id: str, received_at: float) -> None:
         if self._callbacks is None:
             return
+        received_at = received_at or time.monotonic()
         event = ASREvent(
+            segment_id=segment_id or self._event_id("dashscope"),
             text=text.strip(),
             status=status,
-            segment_id=segment_id or self._event_id("dashscope"),
+            stability=STABILITY_STABILIZING if status == STATUS_FINAL else STABILITY_UNSTABLE,
+            provider="dashscope_realtime",
+            language=self.language,
             received_at=received_at,
             asr_ms=(time.monotonic() - received_at) * 1000.0,
         )
-        if status == "partial":
+        if status == STATUS_PARTIAL:
             self._callbacks.on_partial(event)
         else:
             self._callbacks.on_final(event)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+from src.siminterp.events import STABILITY_STABLE, STABILITY_STABILIZING
 from src.siminterp.subtitles import SubtitleBuffer
 
 
@@ -115,6 +116,82 @@ class SubtitleBufferTests(unittest.TestCase):
         buffer.update("seg_2", "source two", "译文二", "final")
 
         self.assertEqual(buffer.stable_entry_count(), 2)
+
+    def test_stale_version_update_does_not_override_newer_entry(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3)
+
+        buffer.update("seg_1", "source final", "最终译文", "final", version=3)
+        buffer.update("seg_1", "source old", "旧临时译文", "partial", version=2)
+
+        entries = buffer.entries()
+        rendered = buffer.render(show_source=True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].version, 3)
+        self.assertEqual(entries[0].source_text, "source final")
+        self.assertEqual(entries[0].translated_text, "最终译文")
+        self.assertNotIn("旧临时译文", rendered)
+
+    def test_locked_entry_renders_marker_and_locked_role(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3)
+
+        buffer.update(
+            "seg_1",
+            "source final",
+            "最终译文",
+            "final",
+            version=2,
+            stability=STABILITY_STABLE,
+            locked=True,
+        )
+
+        entries = buffer.entries()
+        lines = buffer.render_lines()
+        self.assertTrue(entries[0].locked)
+        self.assertEqual(entries[0].stability, STABILITY_STABLE)
+        self.assertEqual(lines[0].role, "locked")
+        self.assertIn("[已锁定] 最终译文", lines[0].text)
+
+    def test_locked_entry_ignores_plain_update_until_explicit_unlock(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3)
+
+        buffer.update(
+            "seg_1",
+            "source final",
+            "最终译文",
+            "final",
+            version=3,
+            stability=STABILITY_STABLE,
+            locked=True,
+        )
+        buffer.update("seg_1", "source revised", "被覆盖的译文", "revised", version=4)
+
+        entries = buffer.entries()
+        self.assertEqual(entries[0].version, 3)
+        self.assertEqual(entries[0].translated_text, "最终译文")
+        self.assertTrue(entries[0].locked)
+
+        buffer.update(
+            "seg_1",
+            "source revised",
+            "解锁后译文",
+            "revised",
+            version=5,
+            stability=STABILITY_STABILIZING,
+            locked=False,
+        )
+
+        entries = buffer.entries()
+        self.assertEqual(entries[0].version, 5)
+        self.assertEqual(entries[0].translated_text, "解锁后译文")
+        self.assertFalse(entries[0].locked)
+
+    def test_clear_removes_locked_entries(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3)
+        buffer.update("seg_1", "source final", "最终译文", "final", version=2, locked=True)
+
+        buffer.clear()
+
+        self.assertEqual(buffer.entries(), [])
 
 
 if __name__ == "__main__":

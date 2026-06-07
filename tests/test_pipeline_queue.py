@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import queue
+import time
 import unittest
 from types import SimpleNamespace
 
 from src.siminterp.audio.metrics import PipelineMetrics
 from src.siminterp.dictionary import TranslationTerminology
+from src.siminterp.events import STATUS_FINAL, STATUS_PARTIAL
 from src.siminterp.pipeline import InterpretationPipeline, TranscriptItem, TTSWorkItem
+from src.siminterp.transcription.providers import ASREvent
 
 
 class DummyTranscriber:
@@ -58,13 +61,22 @@ class QueueLogger:
             }
         )
 
-    def log_translation(self, *, segment_id: str, source_text: str, translated_text: str, status: str) -> None:
+    def log_translation(
+        self,
+        *,
+        segment_id: str,
+        source_text: str,
+        translated_text: str,
+        status: str,
+        version: int = 1,
+    ) -> None:
         self.translations.append(
             {
                 "segment_id": segment_id,
                 "source_text": source_text,
                 "translated_text": translated_text,
                 "status": status,
+                "version": version,
             }
         )
 
@@ -127,6 +139,61 @@ class EchoTranslator:
         return f"译文:{sentence}"
 
 
+class ContextRecordingTranslator(EchoTranslator):
+    def __init__(self) -> None:
+        self.context_calls: list[tuple[str, ...]] = []
+
+    def translate(
+        self,
+        *,
+        sentence: str,
+        target_language: str,
+        previous_chunks,
+        topic: str,
+        source_language: str = "",
+    ) -> str:
+        self.context_calls.append(tuple(previous_chunks))
+        return super().translate(
+            sentence=sentence,
+            target_language=target_language,
+            previous_chunks=previous_chunks,
+            topic=topic,
+            source_language=source_language,
+        )
+
+
+class FinalPlanRecordingTranslator(EchoTranslator):
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def translate(
+        self,
+        *,
+        sentence: str,
+        target_language: str,
+        previous_chunks,
+        topic: str,
+        source_language: str = "",
+        translation_status: str = STATUS_FINAL,
+        merge_candidates=(),
+    ) -> str:
+        self.calls.append(
+            {
+                "sentence": sentence,
+                "previous_chunks": tuple(previous_chunks),
+                "translation_status": translation_status,
+                "merge_candidates": tuple(merge_candidates),
+            }
+        )
+        return super().translate(
+            sentence=sentence,
+            target_language=target_language,
+            previous_chunks=previous_chunks,
+            topic=topic,
+            source_language=source_language,
+        )
+
+
 class DummyTTSEngine:
     def __init__(self) -> None:
         self.spoken: list[str] = []
@@ -154,6 +221,9 @@ class PipelineQueueTests(unittest.TestCase):
             correction_enabled=False,
             max_translation_queue=2,
             stop_join_timeout=0.2,
+            incremental_translation_policy="accurate",
+            partial_translation_enabled=True,
+            partial_translation_min_interval_ms=0,
         )
         logger = QueueLogger()
         pipeline = InterpretationPipeline(
@@ -167,7 +237,12 @@ class PipelineQueueTests(unittest.TestCase):
             TranscriptItem(text="final one", received_at=1.0, segment_id="seg_1", status="final")
         )
         pipeline._enqueue_translation(
-            TranscriptItem(text="partial old", received_at=2.0, segment_id="seg_2", status="partial")
+            TranscriptItem(
+                text="partial old is long enough to translate safely",
+                received_at=2.0,
+                segment_id="seg_2",
+                status="partial",
+            )
         )
         pipeline._enqueue_translation(
             TranscriptItem(text="final two", received_at=3.0, segment_id="seg_3", status="final")
@@ -184,6 +259,7 @@ class PipelineQueueTests(unittest.TestCase):
         self.assertEqual([item.text for item in remaining], ["final one", "final two"])
         self.assertEqual(len(logger.queue_messages), 1)
         self.assertEqual(logger.pipeline_metrics[-1].translation_queue, 2)
+        self.assertTrue(any(metrics.stage == "translation_partial_dropped" for metrics in logger.pipeline_metrics))
 
     def test_translation_queue_drops_new_partial_when_only_finals_are_pending(self) -> None:
         config = SimpleNamespace(
@@ -194,6 +270,9 @@ class PipelineQueueTests(unittest.TestCase):
             correction_enabled=False,
             max_translation_queue=2,
             stop_join_timeout=0.2,
+            incremental_translation_policy="balanced",
+            partial_translation_enabled=True,
+            partial_translation_min_interval_ms=0,
         )
         logger = QueueLogger()
         pipeline = InterpretationPipeline(
@@ -210,7 +289,12 @@ class PipelineQueueTests(unittest.TestCase):
             TranscriptItem(text="final two", received_at=2.0, segment_id="seg_2", status="final")
         )
         pipeline._enqueue_translation(
-            TranscriptItem(text="partial late", received_at=3.0, segment_id="seg_3", status="partial")
+            TranscriptItem(
+                text="partial late is long enough but should not chase old final work",
+                received_at=3.0,
+                segment_id="seg_3",
+                status="partial",
+            )
         )
 
         assert pipeline.translation_queue is not None
@@ -222,7 +306,238 @@ class PipelineQueueTests(unittest.TestCase):
                 break
 
         self.assertEqual([item.text for item in remaining], ["final one", "final two"])
-        self.assertIn("Dropped a stale partial", logger.queue_messages[-1])
+        self.assertIn("translation_queue_backlog", logger.queue_messages[-1])
+        self.assertTrue(any(metrics.stage == "translation_partial_skipped" for metrics in logger.pipeline_metrics))
+
+    def test_partial_translation_queue_keeps_latest_only(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            max_translation_queue=5,
+            stop_join_timeout=0.2,
+            incremental_translation_policy="accurate",
+            partial_translation_enabled=True,
+            partial_translation_min_interval_ms=0,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=object(),  # type: ignore[arg-type]
+        )
+
+        pipeline._enqueue_translation(
+            TranscriptItem(
+                text="first partial is long enough to schedule",
+                received_at=1.0,
+                segment_id="seg_1",
+                status=STATUS_PARTIAL,
+            )
+        )
+        pipeline._last_partial_translation_at = 0.0
+        pipeline._enqueue_translation(
+            TranscriptItem(
+                text="second partial is the latest one to keep",
+                received_at=2.0,
+                segment_id="seg_2",
+                status=STATUS_PARTIAL,
+            )
+        )
+
+        assert pipeline.translation_queue is not None
+        queued = pipeline.translation_queue.get_nowait()
+        self.assertEqual(queued.segment_id, "seg_2")
+        self.assertEqual(queued.text, "second partial is the latest one to keep")
+        self.assertTrue(pipeline.translation_queue.empty())
+        self.assertTrue(any(metrics.stage == "translation_partial_dropped" for metrics in logger.pipeline_metrics))
+
+    def test_partial_translation_can_be_disabled_before_queueing(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            max_translation_queue=5,
+            stop_join_timeout=0.2,
+            incremental_translation_policy="accurate",
+            partial_translation_enabled=False,
+            partial_translation_min_interval_ms=0,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=object(),  # type: ignore[arg-type]
+        )
+
+        pipeline._enqueue_translation(
+            TranscriptItem(
+                text="partial disabled should never reach translation queue",
+                received_at=1.0,
+                segment_id="seg_1",
+                status=STATUS_PARTIAL,
+            )
+        )
+
+        assert pipeline.translation_queue is not None
+        self.assertTrue(pipeline.translation_queue.empty())
+        self.assertIn("partial_translation_disabled", logger.queue_messages[-1])
+        self.assertTrue(any(metrics.stage == "translation_partial_skipped" for metrics in logger.pipeline_metrics))
+
+    def test_slow_translation_degrades_and_throttles_partial_translation(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            max_translation_queue=5,
+            stop_join_timeout=0.2,
+            incremental_translation_policy="accurate",
+            partial_translation_enabled=True,
+            partial_translation_min_interval_ms=0,
+            partial_update_interval_ms=400,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=object(),  # type: ignore[arg-type]
+        )
+
+        pipeline._log_pipeline_metrics(PipelineMetrics(stage="translation", translation_ms=2500.0))
+        pipeline._last_partial_translation_at = time.monotonic() - 0.7
+        pipeline._enqueue_translation(
+            TranscriptItem(
+                text="partial text long enough to be allowed when the strategy is normal",
+                received_at=1.0,
+                segment_id="seg_1",
+                status=STATUS_PARTIAL,
+            )
+        )
+
+        assert pipeline.translation_queue is not None
+        self.assertEqual(logger.pipeline_metrics[-1].realtime_strategy, "degraded")
+        self.assertEqual(logger.pipeline_metrics[-1].partial_translation_interval_ms, 1250)
+        self.assertTrue(pipeline.translation_queue.empty())
+        self.assertIn("partial_too_frequent", logger.queue_messages[-1])
+
+    def test_degraded_strategy_keeps_final_translation_priority(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            max_translation_queue=5,
+            stop_join_timeout=0.2,
+            incremental_translation_policy="accurate",
+            partial_translation_enabled=True,
+            partial_translation_min_interval_ms=0,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=object(),  # type: ignore[arg-type]
+        )
+
+        pipeline._log_pipeline_metrics(PipelineMetrics(stage="translation", translation_ms=2500.0))
+        pipeline._enqueue_translation(
+            TranscriptItem(
+                text="partial text long enough to queue before final",
+                received_at=1.0,
+                segment_id="seg_1",
+                status=STATUS_PARTIAL,
+            )
+        )
+        pipeline._enqueue_translation(
+            TranscriptItem(
+                text="final text wins",
+                received_at=2.0,
+                segment_id="seg_1",
+                status=STATUS_FINAL,
+                version=2,
+            )
+        )
+
+        assert pipeline.translation_queue is not None
+        remaining = []
+        while True:
+            try:
+                remaining.append(pipeline.translation_queue.get_nowait())
+            except queue.Empty:
+                break
+
+        self.assertEqual([item.text for item in remaining], ["final text wins"])
+        self.assertTrue(any(metrics.stage == "translation_partial_dropped" for metrics in logger.pipeline_metrics))
+
+    def test_adaptive_strategy_recovers_after_healthy_translation_samples(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            max_translation_queue=5,
+            stop_join_timeout=0.2,
+            incremental_translation_policy="accurate",
+            partial_translation_enabled=True,
+            partial_translation_min_interval_ms=0,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=object(),  # type: ignore[arg-type]
+        )
+
+        pipeline._log_pipeline_metrics(PipelineMetrics(stage="translation", translation_ms=2500.0))
+        self.assertEqual(logger.pipeline_metrics[-1].realtime_strategy, "degraded")
+        for _ in range(5):
+            pipeline._log_pipeline_metrics(PipelineMetrics(stage="translation", translation_ms=100.0))
+
+        self.assertEqual(logger.pipeline_metrics[-1].realtime_strategy, "normal")
+        self.assertEqual(logger.pipeline_metrics[-1].partial_translation_interval_ms, 500)
+
+    def test_slow_asr_degrades_partial_asr_frequency(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            max_translation_queue=5,
+            stop_join_timeout=0.2,
+            incremental_translation_policy="balanced",
+            partial_translation_enabled=True,
+            partial_translation_min_interval_ms=0,
+            partial_update_interval_ms=400,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=object(),  # type: ignore[arg-type]
+        )
+
+        pipeline._log_pipeline_metrics(PipelineMetrics(stage="partial_asr", asr_ms=2000.0))
+
+        self.assertEqual(logger.pipeline_metrics[-1].realtime_strategy, "degraded")
+        self.assertEqual(logger.pipeline_metrics[-1].partial_asr_interval_ms, 1000)
+        self.assertTrue(pipeline._accept_adaptive_partial_asr_event(10.0))
+        self.assertFalse(pipeline._accept_adaptive_partial_asr_event(10.1))
+        self.assertTrue(any(metrics.stage == "partial_asr_skipped" for metrics in logger.pipeline_metrics))
 
     def test_pause_clears_pending_work_and_resume_unsets_pause(self) -> None:
         config = SimpleNamespace(
@@ -288,12 +603,16 @@ class PipelineQueueTests(unittest.TestCase):
 
         self.assertEqual(first.source_text, "Docker Compose")
         self.assertEqual(first.translated_text, "译文:Docker Compose")
+        self.assertEqual(first.version, 3)
+        self.assertEqual(first.source_version, 2)
+        self.assertEqual(first.translation_version, 2)
         self.assertEqual(translator.translation_calls, ["Docker Compose"])
         self.assertEqual(logger.revisions[-1]["segment_id"], first.segment_id)
         self.assertEqual(logger.revisions[-1]["source_text"], "Docker Compose")
         self.assertEqual(logger.revisions[-1]["revision_type"], "source")
         self.assertEqual(logger.revisions[-1]["previous_source_text"], "doctor compose")
         self.assertEqual(logger.revisions[-1]["previous_translated_text"], "医生组成")
+        self.assertEqual(first.latest_revision().revised_translated_text, "译文:Docker Compose")
 
     def test_partial_translation_updates_active_segment_and_final_overwrites_it(self) -> None:
         config = SimpleNamespace(
@@ -334,6 +653,7 @@ class PipelineQueueTests(unittest.TestCase):
                 asr_ms=20.0,
                 segment_id=segment_id,
                 status="final",
+                version=2,
             )
         )
         pipeline.translation_queue.put(None)
@@ -347,6 +667,255 @@ class PipelineQueueTests(unittest.TestCase):
         self.assertEqual(segment.status, "translated")
         self.assertEqual(logger.translations[0]["status"], "partial")
         self.assertEqual(logger.translations[1]["status"], "final")
+        self.assertTrue(any(metrics.stage == "translation_partial" for metrics in logger.pipeline_metrics))
+
+    def test_partial_translation_does_not_enter_previous_chunks(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            max_translation_queue=3,
+            stop_join_timeout=0.2,
+            translation_language="zh",
+            topic="",
+        )
+        logger = QueueLogger()
+        translator = ContextRecordingTranslator()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=translator,  # type: ignore[arg-type]
+        )
+        pipeline.previous_chunks.append("stable context")
+        segment_id = pipeline._ensure_active_partial_id()
+        assert pipeline.translation_queue is not None
+        pipeline.translation_queue.put(
+            TranscriptItem(
+                text="partial text long enough for translation",
+                received_at=1.0,
+                asr_ms=10.0,
+                segment_id=segment_id,
+                status=STATUS_PARTIAL,
+                translation_context_chunks=("stable context",),
+            )
+        )
+        pipeline.translation_queue.put(None)
+
+        pipeline._translation_worker()
+
+        self.assertEqual(translator.context_calls, [("stable context",)])
+        self.assertEqual(list(pipeline.previous_chunks), ["stable context"])
+
+    def test_final_translation_uses_stable_context_and_merge_candidates(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            max_translation_queue=3,
+            stop_join_timeout=0.2,
+            translation_language="zh",
+            topic="",
+            input_language="en",
+            incremental_translation_policy="fast",
+            scenario_preset="fast",
+            final_merge_window=3,
+        )
+        logger = QueueLogger()
+        translator = FinalPlanRecordingTranslator()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=translator,  # type: ignore[arg-type]
+        )
+        pipeline.segment_store.add("First stable source", "第一条稳定译文")
+        pipeline.segment_store.add_partial("Partial source", "临时译文")
+        pipeline.segment_store.add("Second stable source", "第二条稳定译文")
+        pipeline._sync_previous_chunks()
+        assert pipeline.translation_queue is not None
+        pipeline.translation_queue.put(
+            TranscriptItem(
+                text="API",
+                received_at=1.0,
+                asr_ms=10.0,
+                segment_id="seg_final",
+                status=STATUS_FINAL,
+            )
+        )
+        pipeline.translation_queue.put(None)
+
+        pipeline._translation_worker()
+
+        call = translator.calls[0]
+        self.assertEqual(call["sentence"], "API")
+        self.assertEqual(call["translation_status"], STATUS_FINAL)
+        self.assertEqual(
+            call["previous_chunks"],
+            ("第一条稳定译文", "第二条稳定译文"),
+        )
+        self.assertEqual(
+            call["merge_candidates"],
+            ("First stable source", "Second stable source"),
+        )
+
+    def test_incomplete_final_translation_wait_is_scenario_controlled(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            max_translation_queue=3,
+            stop_join_timeout=0.2,
+            translation_language="zh",
+            topic="",
+            input_language="en",
+            incremental_translation_policy="balanced",
+            scenario_preset="general",
+            final_merge_window=3,
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=FinalPlanRecordingTranslator(),  # type: ignore[arg-type]
+        )
+        assert pipeline.translation_queue is not None
+        pipeline.translation_queue.put(
+            TranscriptItem(
+                text="because",
+                received_at=1.0,
+                asr_ms=10.0,
+                segment_id="seg_final",
+                status=STATUS_FINAL,
+            )
+        )
+        pipeline.translation_queue.put(None)
+
+        pipeline._translation_worker()
+
+        wait_metrics = [
+            metrics for metrics in logger.pipeline_metrics if metrics.stage == "translation_final_wait"
+        ]
+        self.assertEqual(len(wait_metrics), 1)
+        self.assertIn("120ms", wait_metrics[0].message)
+
+    def test_streaming_asr_metadata_reaches_final_segment_snapshot(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            max_translation_queue=3,
+            stop_join_timeout=0.2,
+            translation_language="zh",
+            topic="",
+            asr_provider="dashscope_realtime",
+            input_language="en",
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=EchoTranslator(),  # type: ignore[arg-type]
+        )
+        event = ASREvent(
+            segment_id="provider_seg_1",
+            text="hello world",
+            status=STATUS_FINAL,
+            start_ms=120,
+            end_ms=980,
+            confidence=0.87,
+            provider="dashscope_realtime",
+            language="en",
+            received_at=1.0,
+            asr_ms=42.0,
+        )
+        assert pipeline.translation_queue is not None
+
+        pipeline._on_streaming_asr_event(event, STATUS_FINAL)
+        pipeline.transcription_queue.put(None)
+        pipeline._transcription_worker()
+        pipeline.translation_queue.put(None)
+        pipeline._translation_worker()
+
+        segment = pipeline.segment_store.entries()[0]
+        snapshot = pipeline.segment_store.snapshot()
+        self.assertEqual(segment.source_text, "hello world")
+        self.assertEqual(segment.translated_text, "译文:hello world")
+        self.assertEqual(segment.start_ms, 120)
+        self.assertEqual(segment.end_ms, 980)
+        self.assertEqual(segment.provider, "dashscope_realtime")
+        self.assertEqual(segment.confidence, 0.87)
+        self.assertEqual(snapshot.segments[0].provider, "dashscope_realtime")
+        self.assertEqual(snapshot.segments[0].start_ms, 120)
+
+    def test_stale_partial_translation_does_not_override_final(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=True,
+            enable_tts=False,
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            max_translation_queue=3,
+            stop_join_timeout=0.2,
+            translation_language="zh",
+            topic="",
+        )
+        logger = QueueLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+            translator=EchoTranslator(),  # type: ignore[arg-type]
+        )
+        segment_id = pipeline._ensure_active_partial_id()
+        assert pipeline.translation_queue is not None
+
+        pipeline.translation_queue.put(
+            TranscriptItem(
+                text="hello world",
+                received_at=2.0,
+                asr_ms=20.0,
+                segment_id=segment_id,
+                status="final",
+                version=2,
+            )
+        )
+        pipeline.translation_queue.put(
+            TranscriptItem(
+                text="hello wor",
+                received_at=1.0,
+                asr_ms=10.0,
+                segment_id=segment_id,
+                status="partial",
+                version=1,
+            )
+        )
+        pipeline.translation_queue.put(None)
+
+        pipeline._translation_worker()
+
+        segment = pipeline.segment_store.entries()[0]
+        self.assertEqual(segment.source_text, "hello world")
+        self.assertEqual(segment.translated_text, "译文:hello world")
+        self.assertEqual(segment.version, 2)
+        self.assertEqual([entry["status"] for entry in logger.translations], ["final"])
+        self.assertTrue(any("Dropped stale partial" in message for message in logger.queue_messages))
+        self.assertTrue(any(metrics.stage == "stale_event_dropped" for metrics in logger.pipeline_metrics))
 
     def test_terminology_hits_are_counted_once_for_stable_segments_only(self) -> None:
         config = SimpleNamespace(

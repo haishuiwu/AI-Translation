@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from src.siminterp.dictionary import TranslationTerminology
+from src.siminterp.events import STATUS_FINAL, STATUS_PARTIAL
 from src.siminterp.segments import SegmentStore
 from src.siminterp.translation.openai_translator import OpenAITranslator
 
@@ -33,6 +34,44 @@ class TranslationPromptTests(unittest.TestCase):
         self.assertIn("API => 应用程序接口", prompt)
         self.assertIn("Preserve: React", prompt)
         self.assertIn("frontend technical talk", prompt)
+
+    def test_translation_prompt_marks_final_context_and_merge_candidates(self) -> None:
+        translator = OpenAITranslator(
+            client=object(),  # type: ignore[arg-type]
+            model="qwen-plus",
+        )
+
+        prompt = translator._build_prompt(
+            "and",
+            "zh",
+            ["上一条稳定译文"],
+            "technical talk",
+            "en",
+            translation_status=STATUS_FINAL,
+            merge_candidates=["Previous source"],
+        )
+
+        self.assertIn("Translation Mode: final stable translation", prompt)
+        self.assertIn("Previous Stable Context: 上一条稳定译文", prompt)
+        self.assertIn("Merge Candidates: Previous source", prompt)
+
+    def test_translation_prompt_marks_partial_as_temporary(self) -> None:
+        translator = OpenAITranslator(
+            client=object(),  # type: ignore[arg-type]
+            model="qwen-plus",
+        )
+
+        prompt = translator._build_prompt(
+            "This is still changing",
+            "zh",
+            [],
+            "",
+            "en",
+            translation_status=STATUS_PARTIAL,
+        )
+
+        self.assertIn("Translation Mode: temporary partial translation", prompt)
+        self.assertIn("Previous Stable Context: None", prompt)
 
     def test_translation_prompt_supports_auto_detected_source_language(self) -> None:
         translator = OpenAITranslator(

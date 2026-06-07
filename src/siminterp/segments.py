@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Iterable, List
 
+from .events import STABILITY_STABILIZING, STABILITY_STABLE, STABILITY_UNSTABLE
+
 
 @dataclass(slots=True)
 class RevisionRecord:
@@ -22,6 +24,15 @@ class Segment:
     source_text: str
     translated_text: str
     status: str = "translated"
+    version: int = 1
+    source_version: int = 1
+    translation_version: int = 1
+    stability: str = STABILITY_UNSTABLE
+    locked: bool = False
+    start_ms: int | None = None
+    end_ms: int | None = None
+    provider: str = ""
+    confidence: float | None = None
     revision_count: int = 0
     revision_history: list[RevisionRecord] = field(default_factory=list)
     created_at: datetime = field(default_factory=datetime.now)
@@ -50,6 +61,15 @@ class SegmentSnapshot:
     source_text: str
     translated_text: str
     status: str
+    version: int
+    source_version: int
+    translation_version: int
+    stability: str
+    locked: bool
+    start_ms: int | None
+    end_ms: int | None
+    provider: str
+    confidence: float | None
     revision_count: int
     created_at: datetime
     updated_at: datetime
@@ -74,41 +94,140 @@ class SegmentStore:
         self._segments: list[Segment] = []
         self._next_id = 1
 
-    def add(self, source_text: str, translated_text: str) -> Segment:
+    def add(
+        self,
+        source_text: str,
+        translated_text: str,
+        *,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        provider: str = "",
+        confidence: float | None = None,
+    ) -> Segment:
         segment = Segment(
             segment_id=f"seg_{self._next_id:06d}",
             source_text=source_text.strip(),
             translated_text=translated_text.strip(),
+            start_ms=_normalize_optional_int(start_ms),
+            end_ms=_normalize_optional_int(end_ms),
+            provider=str(provider or "").strip(),
+            confidence=_normalize_confidence(confidence),
         )
         self._next_id += 1
         self._segments.append(segment)
         return segment
 
-    def add_partial(self, source_text: str = "", translated_text: str = "") -> Segment:
-        segment = self.add(source_text, translated_text)
+    def add_partial(
+        self,
+        source_text: str = "",
+        translated_text: str = "",
+        *,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        provider: str = "",
+        confidence: float | None = None,
+    ) -> Segment:
+        segment = self.add(
+            source_text,
+            translated_text,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            provider=provider,
+            confidence=confidence,
+        )
         segment.status = "partial"
         return segment
 
-    def upsert_partial(self, segment_id: str, source_text: str, translated_text: str) -> Segment:
+    def upsert_partial(
+        self,
+        segment_id: str,
+        source_text: str,
+        translated_text: str,
+        *,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        provider: str = "",
+        confidence: float | None = None,
+    ) -> Segment:
         segment = self._find(segment_id)
         if segment is None:
-            segment = self.add_partial(source_text, translated_text)
+            segment = self.add_partial(
+                source_text,
+                translated_text,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                provider=provider,
+                confidence=confidence,
+            )
+        elif segment.locked:
+            return segment
         else:
+            previous_source_text = segment.source_text
+            previous_translated_text = segment.translated_text
             segment.source_text = source_text.strip()
             segment.translated_text = translated_text.strip()
             segment.status = "partial"
+            segment.stability = STABILITY_UNSTABLE
+            segment.version += 1
+            segment.source_version += 1
+            if segment.translated_text != previous_translated_text:
+                segment.translation_version += 1
+            elif segment.source_text != previous_source_text:
+                segment.translation_version += 1
+            self._apply_metadata(
+                segment,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                provider=provider,
+                confidence=confidence,
+            )
             segment.updated_at = datetime.now()
         return segment
 
-    def finalize(self, segment_id: str, source_text: str, translated_text: str) -> Segment:
+    def finalize(
+        self,
+        segment_id: str,
+        source_text: str,
+        translated_text: str,
+        *,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        provider: str = "",
+        confidence: float | None = None,
+    ) -> Segment:
         segment = self._find(segment_id)
         if segment is None:
-            segment = self.add(source_text, translated_text)
+            segment = self.add(
+                source_text,
+                translated_text,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                provider=provider,
+                confidence=confidence,
+            )
+        elif segment.locked:
+            return segment
         else:
+            previous_source_text = segment.source_text
+            previous_translated_text = segment.translated_text
             segment.source_text = source_text.strip()
             segment.translated_text = translated_text.strip()
+            segment.version += 1
+            segment.source_version += 1
+            if segment.translated_text != previous_translated_text:
+                segment.translation_version += 1
+            elif segment.source_text != previous_source_text:
+                segment.translation_version += 1
+            self._apply_metadata(
+                segment,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                provider=provider,
+                confidence=confidence,
+            )
             segment.updated_at = datetime.now()
         segment.status = "translated"
+        segment.stability = STABILITY_STABILIZING
         return segment
 
     def clear(self) -> None:
@@ -143,6 +262,15 @@ class SegmentStore:
                     source_text=segment.source_text,
                     translated_text=segment.translated_text,
                     status=segment.status,
+                    version=segment.version,
+                    source_version=segment.source_version,
+                    translation_version=segment.translation_version,
+                    stability=segment.stability,
+                    locked=segment.locked,
+                    start_ms=segment.start_ms,
+                    end_ms=segment.end_ms,
+                    provider=segment.provider,
+                    confidence=segment.confidence,
                     revision_count=segment.revision_count,
                     created_at=segment.created_at,
                     updated_at=segment.updated_at,
@@ -157,7 +285,7 @@ class SegmentStore:
         return [
             segment
             for segment in self._segments[-window:]
-            if segment.status not in {"final", "partial"}
+            if segment.status not in {"final", "partial"} and not segment.locked
         ]
 
     def finalize_older_than_recent(self, window: int) -> None:
@@ -167,6 +295,8 @@ class SegmentStore:
         for segment in self._segments[:-window]:
             if segment.status != "final":
                 segment.status = "final"
+                segment.stability = STABILITY_STABLE
+                segment.version += 1
                 segment.updated_at = datetime.now()
 
     def apply_revisions(self, revisions: Iterable[dict[str, str | bool]]) -> List[Segment]:
@@ -175,7 +305,7 @@ class SegmentStore:
         for revision in revisions:
             segment_id = str(revision.get("segment_id", "")).strip()
             segment = by_id.get(segment_id)
-            if segment is None or segment.status == "final":
+            if segment is None or segment.status == "final" or segment.locked:
                 continue
 
             previous_source_text = segment.source_text
@@ -197,6 +327,12 @@ class SegmentStore:
             segment.source_text = revised_source_text
             segment.translated_text = translated_text
             segment.status = "revised"
+            segment.stability = STABILITY_STABILIZING
+            segment.version += 1
+            if segment.source_text != previous_source_text:
+                segment.source_version += 1
+            if segment.translated_text != previous_translated_text:
+                segment.translation_version += 1
             segment.revision_count += 1
             segment.revision_history.append(
                 RevisionRecord(
@@ -224,7 +360,7 @@ class SegmentStore:
         for revision in revisions:
             segment_id = str(revision.get("segment_id", "")).strip()
             segment = by_id.get(segment_id)
-            if segment is None or segment.status == "final":
+            if segment is None or segment.status == "final" or segment.locked:
                 continue
             if segment.revision_count >= max_revisions:
                 continue
@@ -237,6 +373,9 @@ class SegmentStore:
 
             segment.source_text = source_text
             segment.status = "revised"
+            segment.stability = STABILITY_STABILIZING
+            segment.version += 1
+            segment.source_version += 1
             segment.revision_count += 1
             segment.revision_history.append(
                 RevisionRecord(
@@ -252,12 +391,45 @@ class SegmentStore:
             changed.append(segment)
         return changed
 
-    def update_latest_revision_translation(self, segment_id: str, translated_text: str) -> None:
+    def update_latest_revision_translation(self, segment_id: str, translated_text: str) -> Segment | None:
         segment = self._find(segment_id)
         if segment is None or not segment.revision_history:
-            return
+            return None
+        translated_text = translated_text.strip()
+        if not translated_text:
+            return segment
         latest = segment.revision_history[-1]
-        latest.revised_translated_text = translated_text.strip()
+        previous_translated_text = segment.translated_text
+        latest.revised_translated_text = translated_text
+        if translated_text != previous_translated_text:
+            segment.translated_text = translated_text
+            segment.translation_version += 1
+            segment.version += 1
+            segment.stability = STABILITY_STABILIZING
+            segment.updated_at = datetime.now()
+        return segment
+
+    def lock(self, segment_id: str) -> bool:
+        segment = self._find(segment_id)
+        if segment is None:
+            return False
+        if not segment.locked:
+            segment.locked = True
+            segment.stability = STABILITY_STABLE
+            segment.version += 1
+            segment.updated_at = datetime.now()
+        return True
+
+    def unlock(self, segment_id: str) -> bool:
+        segment = self._find(segment_id)
+        if segment is None:
+            return False
+        if segment.locked:
+            segment.locked = False
+            segment.stability = STABILITY_STABILIZING if segment.status != "partial" else STABILITY_UNSTABLE
+            segment.version += 1
+            segment.updated_at = datetime.now()
+        return True
 
     def _find(self, segment_id: str) -> Segment | None:
         segment_id = segment_id.strip()
@@ -265,3 +437,37 @@ class SegmentStore:
             if segment.segment_id == segment_id:
                 return segment
         return None
+
+    @staticmethod
+    def _apply_metadata(
+        segment: Segment,
+        *,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        provider: str = "",
+        confidence: float | None = None,
+    ) -> None:
+        normalized_start = _normalize_optional_int(start_ms)
+        normalized_end = _normalize_optional_int(end_ms)
+        normalized_confidence = _normalize_confidence(confidence)
+        provider = str(provider or "").strip()
+        if normalized_start is not None:
+            segment.start_ms = normalized_start
+        if normalized_end is not None:
+            segment.end_ms = normalized_end
+        if provider:
+            segment.provider = provider
+        if normalized_confidence is not None:
+            segment.confidence = normalized_confidence
+
+
+def _normalize_optional_int(value: int | None) -> int | None:
+    if value is None:
+        return None
+    return max(0, int(value))
+
+
+def _normalize_confidence(value: float | None) -> float | None:
+    if value is None:
+        return None
+    return max(0.0, min(1.0, float(value)))

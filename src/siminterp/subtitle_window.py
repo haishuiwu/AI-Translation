@@ -57,9 +57,12 @@ class SubtitleWindow:
         text.pack(fill="both", expand=True)
         text.tag_configure("source", foreground="#9ca3af")
         text.tag_configure("partial", foreground="#bfdbfe")
+        text.tag_configure("unstable", foreground="#bfdbfe")
         text.tag_configure("final", foreground="#ffffff")
         text.tag_configure("translated", foreground="#ffffff")
+        text.tag_configure("stable", foreground="#dcfce7")
         text.tag_configure("revised", foreground="#fde68a", background="#78350f")
+        text.tag_configure("locked", foreground="#fef3c7", background="#713f12")
         text.configure(state=tk.DISABLED)
 
         self.window = window

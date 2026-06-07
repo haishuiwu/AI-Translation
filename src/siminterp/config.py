@@ -12,6 +12,7 @@ from .demo import REALTIME_DEMO_SETTINGS
 from .languages import normalize_language_code
 from .openai_models import DEFAULT_TTS_MODEL, DEFAULT_TRANSLATION_MODEL
 from .scenario_presets import normalize_scenario_preset, scenario_values
+from .translation.incremental import normalize_translation_policy
 
 
 PRESENTATION_MODES: tuple[str, ...] = ("subtitle_only", "voice_only", "subtitle_voice")
@@ -92,7 +93,14 @@ class AppConfig:
     correction_enabled: bool
     correction_window: int
     max_translation_queue: int
+    incremental_translation_policy: str
+    partial_translation_enabled: bool
+    partial_translation_min_interval_ms: int
     stop_join_timeout: float
+    input_source_mode: str = "device"
+    audio_calibration_seconds: float = 3.0
+    audio_quality_warning_enabled: bool = True
+    enable_loopback_input: bool = False
 
 
 def load_environment() -> None:
@@ -189,7 +197,31 @@ def build_config(args) -> AppConfig:
     asr_correction_max_revisions = max(1, int(_value_or_default(getattr(args, "asr_correction_max_revisions", None), scenario.asr_correction_max_revisions)))
     correction_window = max(1, min(3, int(_value_or_default(getattr(args, "correction_window", None), scenario.correction_window))))
     max_translation_queue = max(1, int(_value_or_default(getattr(args, "max_translation_queue", None), scenario.max_translation_queue)))
+    default_translation_policy = scenario_preset if scenario_preset in {"fast", "accurate"} else "balanced"
+    incremental_translation_policy = normalize_translation_policy(
+        getattr(args, "incremental_translation_policy", None)
+        or os.getenv("INCREMENTAL_TRANSLATION_POLICY")
+        or default_translation_policy
+    )
+    partial_translation_arg = getattr(args, "partial_translation_enabled", None)
+    if partial_translation_arg is None:
+        partial_translation_enabled = not _env_truthy("PARTIAL_TRANSLATION_DISABLED")
+    else:
+        partial_translation_enabled = bool(partial_translation_arg)
+    partial_translation_min_interval_ms = max(
+        0,
+        int(
+            _value_or_default(
+                getattr(args, "partial_translation_min_interval_ms", None),
+                os.getenv("PARTIAL_TRANSLATION_MIN_INTERVAL_MS") or 0,
+            )
+        ),
+    )
     stop_join_timeout = max(0.2, float(getattr(args, "stop_join_timeout", 0.8)))
+    input_source_mode = (os.getenv("INPUT_SOURCE_MODE") or "device").strip() or "device"
+    audio_calibration_seconds = max(3.0, min(5.0, float(os.getenv("AUDIO_CALIBRATION_SECONDS") or 3.0)))
+    audio_quality_warning_enabled = not _env_truthy("AUDIO_QUALITY_WARNING_DISABLED")
+    enable_loopback_input = _env_truthy("ENABLE_LOOPBACK_INPUT")
 
     # Priority: CLI args > Environment variables > Default values
     openai_model = (
@@ -344,7 +376,14 @@ def build_config(args) -> AppConfig:
         correction_enabled=bool(getattr(args, "correction_enabled", True)),
         correction_window=correction_window,
         max_translation_queue=max_translation_queue,
+        incremental_translation_policy=incremental_translation_policy,
+        partial_translation_enabled=partial_translation_enabled,
+        partial_translation_min_interval_ms=partial_translation_min_interval_ms,
         stop_join_timeout=stop_join_timeout,
+        input_source_mode=input_source_mode,
+        audio_calibration_seconds=audio_calibration_seconds,
+        audio_quality_warning_enabled=audio_quality_warning_enabled,
+        enable_loopback_input=enable_loopback_input,
     )
 
 

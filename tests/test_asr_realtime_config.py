@@ -327,6 +327,32 @@ class ASRRealtimeConfigTests(unittest.TestCase):
         self.assertTrue(config.enable_subtitle)
         self.assertTrue(config.enable_tts)
 
+    def test_v21_audio_input_environment_options(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {
+                    "OPENAI_API_KEY": "test-key",
+                    "ENABLE_LOOPBACK_INPUT": "true",
+                    "AUDIO_CALIBRATION_SECONDS": "5",
+                    "AUDIO_QUALITY_WARNING_DISABLED": "true",
+                },
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertTrue(config.enable_loopback_input)
+        self.assertEqual(config.audio_calibration_seconds, 5.0)
+        self.assertFalse(config.audio_quality_warning_enabled)
+
     def test_tts_provider_voice_speed_model_and_output_device_are_configurable(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             args = parse_args(

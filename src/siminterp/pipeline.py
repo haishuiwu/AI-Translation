@@ -4,11 +4,11 @@ import queue
 import threading
 import time
 import tempfile
+import inspect
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
-from typing import Deque, Dict, Optional, Union
+from typing import Deque, Dict, Optional, Sequence, Union
 
 import speech_recognition as sr
 
@@ -19,11 +19,18 @@ from .audio.stream_capture import VADStreamCapture
 from .correction import CorrectionEngine
 from .config import AppConfig
 from .dictionary import TranslationTerminology, detect_terminology_hits
+from .events import STABILITY_STABILIZING, STABILITY_UNSTABLE, STATUS_FINAL, STATUS_PARTIAL
 from .logging_utils import RichLogger
 from .segments import Segment, SegmentStore
 from .stability import ASRProviderError, ProviderHealth, friendly_error_message
 from .transcription.engines import Transcriber, create_transcriber
 from .transcription.providers import ASREvent, StreamingCallbacks
+from .translation.incremental import (
+    IncrementalTranslationPolicy,
+    TranslationDecision,
+    TranslationRequest,
+    build_final_translation_plan,
+)
 from .translation.openai_translator import OpenAITranslator
 from .tts.speech import TTSEngineProtocol
 
@@ -35,6 +42,17 @@ class TranscriptItem:
     asr_ms: float = 0.0
     segment_id: str = ""
     status: str = "final"
+    version: int = 1
+    start_ms: int | None = None
+    end_ms: int | None = None
+    stability: str = STABILITY_STABILIZING
+    stable_tokens: tuple[str, ...] = ()
+    confidence: float | None = None
+    provider: str = ""
+    language: str = ""
+    translation_context_chunks: tuple[str, ...] = ()
+    translation_policy: str = ""
+    translation_reason: str = ""
 
 
 @dataclass(slots=True)
@@ -43,6 +61,7 @@ class AudioWorkItem:
     received_at: float
     segment_id: str = ""
     status: str = "final"
+    version: int = 1
 
 
 @dataclass(slots=True)
@@ -52,6 +71,11 @@ class TTSWorkItem:
     status: str = "final"
     revision_count: int = 0
     created_at: float = field(default_factory=time.monotonic)
+
+
+ADAPTIVE_NORMAL = "normal"
+ADAPTIVE_DEGRADED = "degraded"
+ADAPTIVE_RECOVERING = "recovering"
 
 
 class InterpretationPipeline:
@@ -86,6 +110,17 @@ class InterpretationPipeline:
             else None
         )
         self.previous_chunks: Deque[str] = deque(maxlen=config.chunk_history)
+        self.translation_policy = IncrementalTranslationPolicy.from_name(
+            getattr(config, "incremental_translation_policy", None)
+        )
+        self._last_partial_translation_at = 0.0
+        self._adaptive_strategy = ADAPTIVE_NORMAL
+        self._adaptive_recovering_ticks = 0
+        self._recent_translation_ms: Deque[float] = deque(maxlen=5)
+        self._recent_asr_ms: Deque[float] = deque(maxlen=5)
+        self._recent_partial_drop_pressure = 0
+        self._partial_translation_dropped_count = 0
+        self._last_provider_partial_asr_at = 0.0
         self.segment_store = SegmentStore()
         self.correction_engine: Optional[CorrectionEngine] = (
             CorrectionEngine(translator, window=config.correction_window)
@@ -199,7 +234,12 @@ class InterpretationPipeline:
         )
         self._vad_capture.start()
         self.logger.log_panel("Start speaking. VAD segmentation is active.", "ACTION", "green1")
-        self._emit_provider_health(ProviderHealth(name="mic", status="running", message="VAD 音频采集运行中。"))
+        capture_message = (
+            "Loopback 系统音频采集运行中。"
+            if getattr(self.config, "input_source_mode", "device") == "loopback"
+            else "VAD 音频采集运行中。"
+        )
+        self._emit_provider_health(ProviderHealth(name="mic", status="running", message=capture_message))
 
     def _use_vad_capture(self) -> bool:
         return bool(
@@ -417,6 +457,7 @@ class InterpretationPipeline:
             audio_path.unlink(missing_ok=True)
             return
         segment_id = self._take_active_partial_id()
+        version = self._next_segment_version(segment_id) if segment_id else 1
         if self._rolling_buffer is not None:
             self._rolling_buffer.clear()
         self._drain_queue(self.partial_audio_queue)
@@ -426,6 +467,7 @@ class InterpretationPipeline:
                 received_at=time.monotonic(),
                 segment_id=segment_id,
                 status="final",
+                version=version,
             )
         )
 
@@ -434,7 +476,7 @@ class InterpretationPipeline:
             return
         self._rolling_buffer.append(frame)
         now = time.monotonic()
-        interval_seconds = max(0.2, getattr(self.config, "partial_update_interval_ms", 1000) / 1000.0)
+        interval_seconds = max(0.2, self._adaptive_partial_asr_interval_ms() / 1000.0)
         if now - self._last_partial_at < interval_seconds:
             return
         self._last_partial_at = now
@@ -444,12 +486,14 @@ class InterpretationPipeline:
         )
         if path is None:
             return
+        segment_id = self._ensure_active_partial_id()
         self._replace_pending_partial(
             AudioWorkItem(
                 path=path,
                 received_at=now,
-                segment_id=self._ensure_active_partial_id(),
+                segment_id=segment_id,
                 status="partial",
+                version=self._current_segment_version(segment_id),
             )
         )
 
@@ -475,6 +519,30 @@ class InterpretationPipeline:
 
     def _accepts_partial(self, segment_id: str) -> bool:
         return self._use_provider_streaming_asr() or self._is_current_partial(segment_id)
+
+    def _current_segment_version(self, segment_id: str) -> int:
+        segment_id = str(segment_id or "").strip()
+        if not segment_id:
+            return 1
+        for segment in self.segment_store.entries():
+            if segment.segment_id == segment_id:
+                return max(1, int(getattr(segment, "version", 1)))
+        return 1
+
+    def _next_segment_version(self, segment_id: str) -> int:
+        return self._current_segment_version(segment_id) + 1 if segment_id else 1
+
+    def _is_stale_transcript_item(self, item: TranscriptItem) -> bool:
+        if not item.segment_id:
+            return False
+        return max(1, int(item.version)) < self._current_segment_version(item.segment_id)
+
+    def _log_stale_event(self, item: TranscriptItem, stage: str) -> None:
+        self._log_queue_status(
+            f"Dropped stale {item.status} transcript for {item.segment_id} at {stage}; "
+            f"event_version={item.version}, current_version={self._current_segment_version(item.segment_id)}."
+        )
+        self._log_pipeline_metrics(PipelineMetrics(stage="stale_event_dropped"))
 
     def _replace_pending_partial(self, item: AudioWorkItem) -> None:
         self._drain_queue(self.partial_audio_queue)
@@ -509,8 +577,16 @@ class InterpretationPipeline:
         text = event.text.strip()
         if not text:
             return
+        status = str(getattr(event, "status", "") or status or STATUS_FINAL).strip()
+        if status == STATUS_PARTIAL and not self._accept_adaptive_partial_asr_event(event.received_at):
+            return
         segment_id = self._internal_stream_segment_id(event.segment_id)
-        if status == "final":
+        version = (
+            self._next_segment_version(segment_id)
+            if status == STATUS_FINAL
+            else self._current_segment_version(segment_id)
+        )
+        if status == STATUS_FINAL:
             self._streaming_segment_ids.pop(event.segment_id, None)
         self.transcription_queue.put(
             TranscriptItem(
@@ -519,6 +595,16 @@ class InterpretationPipeline:
                 asr_ms=event.asr_ms,
                 segment_id=segment_id,
                 status=status,
+                version=version,
+                start_ms=getattr(event, "start_ms", None),
+                end_ms=getattr(event, "end_ms", None),
+                stability=getattr(event, "stability", "") or (
+                    STABILITY_STABILIZING if status == STATUS_FINAL else STABILITY_UNSTABLE
+                ),
+                stable_tokens=tuple(getattr(event, "stable_tokens", ()) or ()),
+                confidence=getattr(event, "confidence", None),
+                provider=getattr(event, "provider", "") or getattr(self.config, "asr_provider", ""),
+                language=getattr(event, "language", "") or getattr(self.config, "input_language", ""),
             )
         )
         self._emit_provider_health(ProviderHealth(name="asr", status="running", message="实时 ASR 正常输出。"))
@@ -609,6 +695,7 @@ class InterpretationPipeline:
                         segment_id=item.segment_id,
                         status=item.status,
                         received_at=item.received_at,
+                        version=item.version,
                     )
                 else:
                     self._transcribe_audio_file(item)
@@ -641,6 +728,7 @@ class InterpretationPipeline:
                     segment_id=item.segment_id,
                     status="partial",
                     received_at=item.received_at,
+                    version=item.version,
                 )
             except Exception as error:  # pragma: no cover - runtime safety
                 message = friendly_error_message(error, context="ASR")
@@ -659,6 +747,7 @@ class InterpretationPipeline:
         segment_id: str = "",
         status: str = "final",
         received_at: Optional[float] = None,
+        version: int = 1,
     ) -> None:
         if self._stopping.is_set() or self._paused.is_set():
             return
@@ -677,6 +766,10 @@ class InterpretationPipeline:
                     asr_ms=asr_ms,
                     segment_id=segment_id,
                     status=status,
+                    version=version,
+                    stability=STABILITY_STABILIZING if status == STATUS_FINAL else STABILITY_UNSTABLE,
+                    provider=getattr(self.config, "asr_provider", "") or getattr(self.config, "transcriber", ""),
+                    language=getattr(self.config, "input_language", ""),
                 )
             )
             self._log_pipeline_metrics(PipelineMetrics(stage=f"{status}_asr", asr_ms=asr_ms))
@@ -692,6 +785,10 @@ class InterpretationPipeline:
                 continue
             text = item.text if isinstance(item, TranscriptItem) else item
             status = item.status if isinstance(item, TranscriptItem) else "final"
+            if isinstance(item, TranscriptItem) and self._is_stale_transcript_item(item):
+                self._log_stale_event(item, "transcription")
+                self.transcription_queue.task_done()
+                continue
             if status == "partial":
                 if not self._accepts_partial(item.segment_id):
                     self.transcription_queue.task_done()
@@ -709,23 +806,47 @@ class InterpretationPipeline:
 
     def _enqueue_translation(self, item: Union[str, TranscriptItem]) -> None:
         assert self.translation_queue is not None
-        is_partial = isinstance(item, TranscriptItem) and item.status == "partial"
+        is_partial = isinstance(item, TranscriptItem) and item.status == STATUS_PARTIAL
         dropped = self._drop_pending_partials()
+        if dropped:
+            self._log_queue_status(
+                f"Dropped {dropped} stale partial transcript chunk(s); translation queue size={self.translation_queue.qsize()}."
+            )
+            self._log_pipeline_metrics(
+                PipelineMetrics(
+                    stage="translation_partial_dropped",
+                    partial_dropped_count=dropped,
+                    message=f"dropped={dropped}",
+                )
+            )
+        if is_partial:
+            decision = self._decide_partial_translation(item)
+            if not decision.should_translate:
+                self._log_partial_translation_skip(decision)
+                return
+            item.text = decision.text
+            item.translation_context_chunks = decision.context_chunks
+            item.translation_policy = decision.policy
+            item.translation_reason = decision.reason
         if self.translation_queue.qsize() >= self.config.max_translation_queue:
             if is_partial:
                 self._log_queue_status(
                     "Dropped a stale partial transcript because final translation work is backed up."
                 )
-                self._log_pipeline_metrics(PipelineMetrics(stage="queue"))
+                self._log_pipeline_metrics(
+                    PipelineMetrics(
+                        stage="translation_partial_dropped",
+                        partial_dropped_count=1,
+                        message="max_translation_queue",
+                    )
+                )
                 return
             self._log_queue_status(
                 "Translation queue is full; keeping final transcript and allowing a temporary backlog."
             )
-        if dropped:
-            self._log_queue_status(
-                f"Dropped {dropped} stale partial transcript chunk(s); translation queue size={self.translation_queue.qsize()}."
-            )
         self.translation_queue.put(item)
+        if is_partial:
+            self._last_partial_translation_at = time.monotonic()
         self._log_pipeline_metrics(PipelineMetrics(stage="queue"))
 
     def _drop_pending_partials(self) -> int:
@@ -737,7 +858,7 @@ class InterpretationPipeline:
                 item = self.translation_queue.get_nowait()
             except queue.Empty:
                 break
-            if isinstance(item, TranscriptItem) and item.status == "partial":
+            if isinstance(item, TranscriptItem) and item.status == STATUS_PARTIAL:
                 dropped += 1
             else:
                 kept.append(item)
@@ -748,6 +869,44 @@ class InterpretationPipeline:
         for item in kept:
             self.translation_queue.put(item)
         return dropped
+
+    def _decide_partial_translation(self, item: TranscriptItem) -> TranslationDecision:
+        if not bool(getattr(self.config, "partial_translation_enabled", True)):
+            return TranslationDecision(
+                should_translate=False,
+                policy=self.translation_policy.name,
+                status=item.status,
+                text=item.text,
+                reason="partial_translation_disabled",
+            )
+        now = time.monotonic()
+        configured_interval_ms = int(getattr(self.config, "partial_translation_min_interval_ms", 0) or 0)
+        base_interval_ms = configured_interval_ms or self.translation_policy.settings.min_partial_interval_ms
+        interval_ms = self._adaptive_partial_translation_interval_ms(base_interval_ms)
+        request = TranslationRequest(
+            text=item.text,
+            status=item.status,
+            segment_id=item.segment_id,
+            version=item.version,
+            previous_chunks=tuple(self.previous_chunks),
+            now=now,
+            last_partial_translation_at=self._last_partial_translation_at,
+            translation_queue_size=self.translation_queue.qsize() if self.translation_queue else 0,
+            partial_translation_min_interval_ms=interval_ms,
+        )
+        return self.translation_policy.decide(request)
+
+    def _log_partial_translation_skip(self, decision: TranslationDecision) -> None:
+        assert self.translation_queue is not None
+        self._log_queue_status(
+            f"Skipped partial translation ({decision.reason}); translation queue size={self.translation_queue.qsize()}."
+        )
+        self._log_pipeline_metrics(
+            PipelineMetrics(
+                stage="translation_partial_skipped",
+                message=decision.reason,
+            )
+        )
 
     def _log_queue_status(self, message: str) -> None:
         log_queue_status = getattr(self.logger, "log_queue_status", None)
@@ -770,15 +929,40 @@ class InterpretationPipeline:
             try:
                 text = item.text if isinstance(item, TranscriptItem) else item
                 status = item.status if isinstance(item, TranscriptItem) else "final"
-                if status == "partial" and not self._accepts_partial(item.segment_id):
+                if isinstance(item, TranscriptItem) and self._is_stale_transcript_item(item):
+                    self._log_stale_event(item, "translation")
                     continue
+                if status == STATUS_PARTIAL and not self._accepts_partial(item.segment_id):
+                    continue
+                previous_chunks: Sequence[str] = self.previous_chunks
+                merge_candidates: Sequence[str] = ()
+                if (
+                    isinstance(item, TranscriptItem)
+                    and status == STATUS_PARTIAL
+                    and item.translation_context_chunks
+                ):
+                    previous_chunks = item.translation_context_chunks
+                elif status == STATUS_FINAL:
+                    final_plan = self._build_final_translation_plan(text)
+                    text = final_plan.text
+                    previous_chunks = final_plan.context_chunks
+                    merge_candidates = final_plan.merge_candidates
+                    if final_plan.wait_ms > 0:
+                        self._wait_for_final_translation(final_plan.wait_ms, final_plan.reason)
+                        if self._stopping.is_set() or self._paused.is_set():
+                            continue
+                        if isinstance(item, TranscriptItem) and self._is_stale_transcript_item(item):
+                            self._log_stale_event(item, "translation")
+                            continue
                 translation_started_at = time.monotonic()
-                translated = self.translator.translate(
+                translated = self._translate_text(
                     sentence=text,
                     target_language=self.config.translation_language,
-                    previous_chunks=self.previous_chunks,
+                    previous_chunks=previous_chunks,
                     topic=self.config.topic,
                     source_language=getattr(self.config, "input_language", "en"),
+                    translation_status=status,
+                    merge_candidates=merge_candidates,
                 )
                 self._emit_provider_health(
                     ProviderHealth(name="translation", status="running", message="翻译接口正常。")
@@ -786,26 +970,32 @@ class InterpretationPipeline:
                 translation_ms = (time.monotonic() - translation_started_at) * 1000.0
                 if self._stopping.is_set() or self._paused.is_set():
                     continue
-                if status == "partial":
+                if isinstance(item, TranscriptItem) and self._is_stale_transcript_item(item):
+                    self._log_stale_event(item, "translation")
+                    continue
+                if status == STATUS_PARTIAL:
                     if not self._accepts_partial(item.segment_id):
                         continue
-                    segment = self.segment_store.upsert_partial(item.segment_id, text, translated)
+                    metadata = self._segment_metadata(item) if isinstance(item, TranscriptItem) else {}
+                    segment = self.segment_store.upsert_partial(item.segment_id, text, translated, **metadata)
                     self._log_translation(segment, status="partial")
                     self._log_pipeline_metrics(
                         PipelineMetrics(
-                            stage="partial_translation",
+                            stage="translation_partial",
                             asr_ms=item.asr_ms,
                             translation_ms=translation_ms,
                             total_ms=(time.monotonic() - item.received_at) * 1000.0,
+                            message=item.translation_reason,
                         )
                     )
                     continue
 
                 segment_id = item.segment_id if isinstance(item, TranscriptItem) else ""
+                metadata = self._segment_metadata(item) if isinstance(item, TranscriptItem) else {}
                 if segment_id:
-                    segment = self.segment_store.finalize(segment_id, text, translated)
+                    segment = self.segment_store.finalize(segment_id, text, translated, **metadata)
                 else:
-                    segment = self.segment_store.add(text, translated)
+                    segment = self.segment_store.add(text, translated, **metadata)
                 self._log_translation(segment, status="final")
                 total_ms = None
                 asr_ms = None
@@ -835,6 +1025,155 @@ class InterpretationPipeline:
             finally:
                 self.translation_queue.task_done()
 
+    def _build_final_translation_plan(self, text: str):
+        merge_window = max(0, int(getattr(self.config, "final_merge_window", 3) or 0))
+        return build_final_translation_plan(
+            text=text,
+            previous_chunks=tuple(self.previous_chunks),
+            recent_source_chunks=self._recent_stable_source_chunks(merge_window),
+            policy_name=getattr(self.config, "incremental_translation_policy", None),
+            scenario_preset=getattr(self.config, "scenario_preset", None),
+        )
+
+    def _recent_stable_source_chunks(self, limit: int) -> tuple[str, ...]:
+        if limit <= 0:
+            return ()
+        chunks = [
+            segment.source_text.strip()
+            for segment in self.segment_store.entries()
+            if segment.status != STATUS_PARTIAL and segment.source_text.strip()
+        ]
+        return tuple(chunks[-limit:])
+
+    def _wait_for_final_translation(self, wait_ms: int, reason: str) -> None:
+        wait_ms = max(0, min(300, int(wait_ms)))
+        if wait_ms <= 0:
+            return
+        self._log_pipeline_metrics(
+            PipelineMetrics(stage="translation_final_wait", message=f"{reason}:{wait_ms}ms")
+        )
+        self._stopping.wait(wait_ms / 1000.0)
+
+    def _translate_text(
+        self,
+        *,
+        sentence: str,
+        target_language: str,
+        previous_chunks: Sequence[str],
+        topic: str,
+        source_language: str = "",
+        translation_status: str = STATUS_FINAL,
+        merge_candidates: Sequence[str] = (),
+    ) -> str:
+        assert self.translator is not None
+        kwargs = {
+            "sentence": sentence,
+            "target_language": target_language,
+            "previous_chunks": previous_chunks,
+            "topic": topic,
+            "source_language": source_language,
+        }
+        optional_kwargs = {
+            "translation_status": translation_status,
+            "merge_candidates": merge_candidates,
+        }
+        try:
+            signature = inspect.signature(self.translator.translate)
+        except (TypeError, ValueError):
+            kwargs.update(optional_kwargs)
+        else:
+            parameters = signature.parameters
+            accepts_extra_kwargs = any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
+            for key, value in optional_kwargs.items():
+                if accepts_extra_kwargs or key in parameters:
+                    kwargs[key] = value
+        return self.translator.translate(**kwargs)
+
+    def _adaptive_partial_translation_interval_ms(self, base_interval_ms: int | None = None) -> int:
+        if base_interval_ms is None:
+            configured = int(getattr(self.config, "partial_translation_min_interval_ms", 0) or 0)
+            base_interval_ms = configured or self.translation_policy.settings.min_partial_interval_ms
+        return max(0, int(base_interval_ms * self._adaptive_interval_multiplier()))
+
+    def _adaptive_partial_asr_interval_ms(self, base_interval_ms: int | None = None) -> int:
+        if base_interval_ms is None:
+            base_interval_ms = int(getattr(self.config, "partial_update_interval_ms", 1000) or 1000)
+        return max(200, int(base_interval_ms * self._adaptive_interval_multiplier()))
+
+    def _adaptive_interval_multiplier(self) -> float:
+        if self._adaptive_strategy == ADAPTIVE_DEGRADED:
+            return 2.5
+        if self._adaptive_strategy == ADAPTIVE_RECOVERING:
+            return 1.5
+        return 1.0
+
+    def _accept_adaptive_partial_asr_event(self, received_at: float = 0.0) -> bool:
+        if self._adaptive_strategy == ADAPTIVE_NORMAL:
+            return True
+        now = float(received_at or time.monotonic())
+        interval_seconds = self._adaptive_partial_asr_interval_ms() / 1000.0
+        if self._last_provider_partial_asr_at and now - self._last_provider_partial_asr_at < interval_seconds:
+            self._log_pipeline_metrics(
+                PipelineMetrics(stage="partial_asr_skipped", message=self._adaptive_strategy)
+            )
+            return False
+        self._last_provider_partial_asr_at = now
+        return True
+
+    def _observe_adaptive_metrics(self, metrics: PipelineMetrics) -> None:
+        if metrics.stage == "translation_partial_dropped":
+            dropped = max(1, int(metrics.partial_dropped_count or 0))
+            self._partial_translation_dropped_count += dropped
+            self._recent_partial_drop_pressure = min(10, self._recent_partial_drop_pressure + dropped)
+        elif metrics.stage in {"translation", "translation_partial", "translation_partial_skipped"}:
+            self._recent_partial_drop_pressure = max(0, self._recent_partial_drop_pressure - 1)
+
+        if metrics.translation_ms is not None:
+            self._recent_translation_ms.append(max(0.0, float(metrics.translation_ms)))
+        if metrics.asr_ms is not None:
+            self._recent_asr_ms.append(max(0.0, float(metrics.asr_ms)))
+
+        if self._has_adaptive_pressure(metrics):
+            self._adaptive_strategy = ADAPTIVE_DEGRADED
+            self._adaptive_recovering_ticks = 0
+            return
+
+        if self._adaptive_strategy == ADAPTIVE_DEGRADED:
+            self._adaptive_strategy = ADAPTIVE_RECOVERING
+            self._adaptive_recovering_ticks = 1
+        elif self._adaptive_strategy == ADAPTIVE_RECOVERING:
+            self._adaptive_recovering_ticks += 1
+            if self._adaptive_recovering_ticks >= 2:
+                self._adaptive_strategy = ADAPTIVE_NORMAL
+                self._adaptive_recovering_ticks = 0
+
+    def _has_adaptive_pressure(self, metrics: PipelineMetrics) -> bool:
+        max_translation_queue = max(1, int(getattr(self.config, "max_translation_queue", 3) or 3))
+        if metrics.translation_queue >= max_translation_queue:
+            return True
+        if self._recent_partial_drop_pressure > 0:
+            return True
+        if self._recent_translation_ms and self._average(self._recent_translation_ms) >= self._translation_slow_ms():
+            return True
+        if self._recent_asr_ms and self._average(self._recent_asr_ms) >= self._asr_slow_ms():
+            return True
+        return False
+
+    def _translation_slow_ms(self) -> float:
+        base = self.translation_policy.settings.min_partial_interval_ms * 2.0
+        return max(1200.0, base)
+
+    def _asr_slow_ms(self) -> float:
+        base = int(getattr(self.config, "partial_update_interval_ms", 1000) or 1000)
+        return max(1000.0, base * 1.5)
+
+    @staticmethod
+    def _average(values: Sequence[float]) -> float:
+        return sum(values) / len(values) if values else 0.0
+
     def _emit_provider_health(self, health: ProviderHealth) -> None:
         self._provider_health[health.name] = health
         log_provider_health = getattr(self.logger, "log_provider_health", None)
@@ -847,6 +1186,11 @@ class InterpretationPipeline:
         metrics.transcription_queue = self.transcription_queue.qsize()
         metrics.translation_queue = self.translation_queue.qsize() if self.translation_queue else 0
         metrics.tts_queue = self.tts_queue.qsize() if self.tts_queue else 0
+        self._observe_adaptive_metrics(metrics)
+        metrics.realtime_strategy = self._adaptive_strategy
+        metrics.partial_dropped_count = self._partial_translation_dropped_count
+        metrics.partial_translation_interval_ms = self._adaptive_partial_translation_interval_ms()
+        metrics.partial_asr_interval_ms = self._adaptive_partial_asr_interval_ms()
         with self._tts_lock:
             metrics.tts_spoken_count = self._tts_spoken_count
             metrics.tts_dropped_count = self._tts_dropped_count
@@ -870,12 +1214,25 @@ class InterpretationPipeline:
         logged = False
         if callable(log_translation):
             try:
-                log_translation(
-                    segment_id=segment.segment_id,
-                    source_text=segment.source_text,
-                    translated_text=segment.translated_text,
-                    status=display_status,
-                )
+                translation_kwargs = {
+                    "segment_id": segment.segment_id,
+                    "source_text": segment.source_text,
+                    "translated_text": segment.translated_text,
+                    "status": display_status,
+                    "version": segment.version,
+                    "stability": segment.stability,
+                    "locked": segment.locked,
+                }
+                try:
+                    log_translation(**translation_kwargs)
+                except TypeError:
+                    translation_kwargs.pop("stability", None)
+                    translation_kwargs.pop("locked", None)
+                    try:
+                        log_translation(**translation_kwargs)
+                    except TypeError:
+                        translation_kwargs.pop("version", None)
+                        log_translation(**translation_kwargs)
                 logged = True
             except TypeError:
                 log_translation(segment.translated_text)
@@ -903,6 +1260,9 @@ class InterpretationPipeline:
                     source_text=segment.source_text,
                     translated_text=segment.translated_text,
                     status=segment.status,
+                    version=segment.version,
+                    stability=segment.stability,
+                    locked=segment.locked,
                     **revision_kwargs,
                 )
                 logged = True
@@ -1091,19 +1451,18 @@ class InterpretationPipeline:
             if self._stopping.is_set() or self._paused.is_set():
                 return
             try:
-                translated_text = self.translator.translate(
+                translated_text = self._translate_text(
                     sentence=segment.source_text,
                     target_language=self.config.translation_language,
                     previous_chunks=self.previous_chunks,
                     topic=self.config.topic,
                     source_language=getattr(self.config, "input_language", "en"),
+                    translation_status=STATUS_FINAL,
                 ).strip()
-                segment.translated_text = translated_text
                 self.segment_store.update_latest_revision_translation(
                     segment.segment_id,
                     translated_text,
                 )
-                segment.updated_at = datetime.now()
                 self._log_revision(segment)
             except Exception as error:  # pragma: no cover - external model resilience
                 self.logger.log_panel(
@@ -1119,6 +1478,15 @@ class InterpretationPipeline:
         for segment in self.segment_store.entries()[-self.config.chunk_history :]:
             if segment.translated_text and segment.status != "partial":
                 self.previous_chunks.append(segment.translated_text)
+
+    @staticmethod
+    def _segment_metadata(item: TranscriptItem) -> dict[str, object]:
+        return {
+            "start_ms": item.start_ms,
+            "end_ms": item.end_ms,
+            "provider": item.provider,
+            "confidence": item.confidence,
+        }
 
     def _tts_worker(self) -> None:
         assert self.tts_queue is not None

@@ -10,7 +10,7 @@ class CompetitionMetricsTests(unittest.TestCase):
     def test_metrics_state_tracks_latency_counts_and_health(self) -> None:
         state = CompetitionMetricsState()
 
-        state.observe_pipeline(PipelineMetrics(stage="partial_translation", total_ms=420.0))
+        state.observe_pipeline(PipelineMetrics(stage="translation_partial", total_ms=420.0))
         state.observe_pipeline(
             PipelineMetrics(
                 stage="translation",
@@ -26,6 +26,10 @@ class CompetitionMetricsTests(unittest.TestCase):
                 tts_dropped_count=2,
                 tts_failed_count=0,
                 tts_current_text="正在播报的译文",
+                realtime_strategy="degraded",
+                partial_dropped_count=3,
+                partial_translation_interval_ms=1250,
+                partial_asr_interval_ms=1000,
             )
         )
         state.observe_pipeline(PipelineMetrics(stage="tts_spoken", tts_spoken_count=2))
@@ -52,6 +56,10 @@ class CompetitionMetricsTests(unittest.TestCase):
         self.assertEqual(snapshot.tts_dropped_count, 2)
         self.assertEqual(snapshot.tts_failed_count, 0)
         self.assertEqual(snapshot.tts_current_text, "")
+        self.assertEqual(snapshot.realtime_strategy, "degraded")
+        self.assertEqual(snapshot.partial_dropped_count, 3)
+        self.assertEqual(snapshot.partial_translation_interval_ms, 1250)
+        self.assertEqual(snapshot.partial_asr_interval_ms, 1000)
 
 
 if __name__ == "__main__":

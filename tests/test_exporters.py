@@ -13,7 +13,14 @@ from src.siminterp.segments import SegmentStore
 class ExporterTests(unittest.TestCase):
     def test_export_session_writes_txt_srt_and_json_files(self) -> None:
         store = SegmentStore()
-        first = store.add("hello world", "你好，世界")
+        first = store.add(
+            "hello world",
+            "你好，世界",
+            start_ms=100,
+            end_ms=1200,
+            provider="dashscope_realtime",
+            confidence=0.88,
+        )
         second = store.add("Docker Compose works", "Docker Compose 可以工作")
         first.created_at = datetime(2026, 6, 6, 10, 0, 0)
         first.updated_at = first.created_at + timedelta(seconds=1)
@@ -32,6 +39,13 @@ class ExporterTests(unittest.TestCase):
 
             payload = json.loads(result.files["json"].read_text(encoding="utf-8"))
             self.assertEqual(payload["segment_count"], 2)
+            self.assertEqual(payload["segments"][0]["version"], 1)
+            self.assertEqual(payload["segments"][0]["source_version"], 1)
+            self.assertEqual(payload["segments"][0]["translation_version"], 1)
+            self.assertEqual(payload["segments"][0]["start_ms"], 100)
+            self.assertEqual(payload["segments"][0]["end_ms"], 1200)
+            self.assertEqual(payload["segments"][0]["provider"], "dashscope_realtime")
+            self.assertEqual(payload["segments"][0]["confidence"], 0.88)
             self.assertEqual(payload["segments"][1]["translated_text"], "Docker Compose 可以工作")
 
     def test_render_helpers_skip_empty_snapshot_cleanly(self) -> None:

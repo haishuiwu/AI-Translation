@@ -9,6 +9,7 @@ from src.siminterp.audio.devices import (
     output_target_label,
     source_type_label,
 )
+from src.siminterp.audio.frontend import AudioFrontendState
 from src.siminterp.audio.metrics import (
     audio_level_percent,
     build_audio_metrics,
@@ -96,12 +97,14 @@ class AudioMetricsTests(unittest.TestCase):
         self.assertEqual(classify_input_source("Stereo Mix"), "system")
         self.assertEqual(classify_input_source("立体声混音 (Realtek Audio)"), "system")
         self.assertEqual(classify_input_source("电脑扬声器 (Realtek HD Audio output)"), "system")
+        self.assertEqual(classify_input_source("WASAPI Loopback Speakers"), "loopback")
         self.assertEqual(classify_input_source("VB-Audio Virtual Cable"), "virtual")
         self.assertEqual(classify_input_source("虚拟声卡输入"), "virtual")
         self.assertEqual(classify_output_target(None, is_default=True), "speaker")
         self.assertEqual(classify_output_target("Speakers (Realtek Audio)"), "speaker")
         self.assertEqual(classify_output_target("USB Headphones"), "headphones")
         self.assertEqual(classify_output_target("VB-Audio Virtual Cable"), "virtual")
+        self.assertEqual(source_type_label("loopback"), "系统回放")
         self.assertEqual(source_type_label("virtual"), "虚拟声卡")
         self.assertEqual(output_target_label("headphones"), "耳机")
         self.assertIn("等待稳定输入", recommendation_for_quality("waiting"))
@@ -134,11 +137,88 @@ class AudioMetricsTests(unittest.TestCase):
             output_target_type="speaker",
             presentation_mode="subtitle_voice",
         )
+        loopback_input = assess_crosstalk_risk(
+            input_source_type="loopback",
+            output_target_type="speaker",
+            presentation_mode="subtitle_voice",
+        )
 
         self.assertEqual(subtitle_only.level, "none")
         self.assertFalse(subtitle_only.requires_confirmation)
         self.assertEqual(virtual_input.level, "medium")
         self.assertFalse(virtual_input.requires_confirmation)
+        self.assertEqual(loopback_input.level, "medium")
+        self.assertFalse(loopback_input.requires_confirmation)
+
+    def test_frontend_state_classifies_continuous_low_volume(self) -> None:
+        state = AudioFrontendState(window_seconds=3)
+        metrics = None
+        for index in range(12):
+            metrics = state.update(
+                build_audio_metrics(pcm_frame(120), is_speech=True, segment_ms=30, frame_ms=30),
+                now=float(index) * 0.03,
+            )
+
+        assert metrics is not None
+        self.assertEqual(metrics.quality, "low")
+        self.assertIn("提高", metrics.recommendation)
+
+    def test_frontend_state_classifies_continuous_clipping(self) -> None:
+        state = AudioFrontendState(window_seconds=3)
+        metrics = None
+        for index in range(12):
+            metrics = state.update(
+                build_audio_metrics(pcm_frame(32767), is_speech=True, segment_ms=30, frame_ms=30),
+                now=float(index) * 0.03,
+            )
+
+        assert metrics is not None
+        self.assertEqual(metrics.quality, "clipping")
+        self.assertGreater(metrics.clipping_ratio, 0.9)
+
+    def test_frontend_state_classifies_silent_input(self) -> None:
+        state = AudioFrontendState(window_seconds=3)
+        metrics = None
+        for index in range(12):
+            metrics = state.update(
+                build_audio_metrics(pcm_frame(0), is_speech=False, segment_ms=0, frame_ms=30),
+                now=float(index) * 0.03,
+            )
+
+        assert metrics is not None
+        self.assertEqual(metrics.quality, "silent")
+
+    def test_frontend_state_classifies_noisy_input(self) -> None:
+        state = AudioFrontendState(window_seconds=3)
+        metrics = None
+        for index in range(12):
+            metrics = state.update(
+                build_audio_metrics(
+                    pcm_frame(900),
+                    is_speech=False,
+                    segment_ms=0,
+                    frame_ms=30,
+                    noise_dbfs=-32.0,
+                ),
+                now=float(index) * 0.03,
+            )
+
+        assert metrics is not None
+        self.assertEqual(metrics.quality, "noisy")
+
+    def test_frontend_state_classifies_unstable_speech_level(self) -> None:
+        state = AudioFrontendState(window_seconds=3)
+        metrics = None
+        amplitudes = [120, 12000] * 6
+        for index, amplitude in enumerate(amplitudes):
+            metrics = state.update(
+                build_audio_metrics(pcm_frame(amplitude), is_speech=True, segment_ms=30, frame_ms=30),
+                now=float(index) * 0.03,
+            )
+
+        assert metrics is not None
+        self.assertEqual(metrics.quality, "unstable")
+        self.assertIn("波动", metrics.recommendation)
 
 
 if __name__ == "__main__":

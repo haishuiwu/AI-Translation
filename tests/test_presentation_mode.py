@@ -4,9 +4,17 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from src.siminterp.audio.metrics import build_audio_metrics
 from src.siminterp.gui import GuiLogger, SimInterpGUI
+from src.siminterp.segments import SegmentStore
 from src.siminterp.subtitles import SubtitleBuffer
+
+
+def pcm_frame(amplitude: int, samples: int = 480) -> bytes:
+    sample = int(amplitude).to_bytes(2, "little", signed=True)
+    return sample * samples
 
 
 class FakeTextWidget:
@@ -68,9 +76,13 @@ class FakeSubtitleArea:
 class FakeSubtitleWindow:
     def __init__(self) -> None:
         self.update_count = 0
+        self.open_count = 0
 
     def update(self) -> None:
         self.update_count += 1
+
+    def open(self) -> None:
+        self.open_count += 1
 
 
 class FakeCanvas:
@@ -199,6 +211,113 @@ class PresentationModeTests(unittest.TestCase):
 
         self.assertEqual(gui.subtitle_area.delete_count, 2)
         self.assertIn("[已修正] 译文一修正", gui.subtitle_area.content)
+
+    def test_lock_latest_subtitle_updates_store_buffer_and_revision_notice(self) -> None:
+        store = SegmentStore()
+        segment = store.add("source one", "译文一")
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+        gui.config = SimpleNamespace(subtitle_bilingual=False, enable_subtitle=True)
+        gui.root = FakeRoot()
+        gui.pipeline = SimpleNamespace(segment_store=store)
+        gui.subtitle_buffer = SubtitleBuffer(max_lines=3)
+        gui.subtitle_area = FakeSubtitleArea()
+        gui.subtitle_window = FakeSubtitleWindow()
+        gui.subtitle_session_count_var = FakeVar()
+        gui.status_var = FakeVar()
+        gui.revision_summary_var = FakeVar()
+        gui.revision_area = FakeTextWidget()
+        gui.revision_records = []
+        gui.terminology_hit_terms = []
+        gui.terminology_hit_total = 0
+        gui._subtitle_follow_latest = True
+        gui._rendering_subtitles = False
+        gui._subtitle_render_signature = None
+        gui.subtitle_buffer.update(
+            segment.segment_id,
+            segment.source_text,
+            segment.translated_text,
+            segment.status,
+            version=segment.version,
+            stability=segment.stability,
+            locked=segment.locked,
+        )
+
+        gui.lock_latest_subtitle()
+
+        entries = gui.subtitle_buffer.entries()
+        self.assertTrue(segment.locked)
+        self.assertTrue(entries[0].locked)
+        self.assertIn("[已锁定] 译文一", gui.subtitle_area.content)
+        self.assertIn("已锁定，跳过自动修正", gui.revision_area.content)
+        self.assertIn("锁定 1", gui.revision_summary_var.value)
+
+        gui.unlock_latest_subtitle()
+
+        entries = gui.subtitle_buffer.entries()
+        self.assertFalse(segment.locked)
+        self.assertFalse(entries[0].locked)
+        self.assertIn("已解锁当前字幕", gui.status_var.value)
+
+    def test_voice_only_mode_does_not_open_subtitle_window(self) -> None:
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+        gui.config = SimpleNamespace(presentation_mode="voice_only")
+        gui.root = FakeRoot()
+        gui.status_var = FakeVar()
+        gui.subtitle_window = FakeSubtitleWindow()
+
+        gui.open_subtitle_window()
+
+        self.assertEqual(gui.subtitle_window.open_count, 0)
+        self.assertEqual(gui.status_var.value, "仅语音模式不打开字幕窗")
+
+    def test_calibration_seconds_is_clamped_to_plan_window(self) -> None:
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+
+        gui.config = SimpleNamespace(audio_calibration_seconds=1.0)
+        self.assertEqual(gui._calibration_seconds(), 3.0)
+
+        gui.config = SimpleNamespace(audio_calibration_seconds=9.0)
+        self.assertEqual(gui._calibration_seconds(), 5.0)
+
+    def test_finish_input_calibration_warns_for_low_microphone_input(self) -> None:
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+        gui.config = SimpleNamespace()
+        gui.root = FakeRoot()
+        gui.status_var = FakeVar()
+        metrics = build_audio_metrics(
+            pcm_frame(120),
+            is_speech=True,
+            segment_ms=30,
+            frame_ms=30,
+            source_type="microphone",
+        )
+
+        with patch("src.siminterp.gui.messagebox.showwarning") as showwarning:
+            gui._finish_input_calibration(metrics)
+
+        self.assertIs(gui._last_calibration_metrics, metrics)
+        self.assertIn("输入校准完成", gui.status_var.value)
+        self.assertIn("偏低", gui.status_var.value)
+        showwarning.assert_called_once()
+        self.assertIn("系统混音", showwarning.call_args.args[1])
+
+    def test_calibration_warning_can_cancel_start(self) -> None:
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+        gui.config = SimpleNamespace(audio_quality_warning_enabled=True)
+        gui.root = FakeRoot()
+        gui.status_var = FakeVar()
+        gui._last_calibration_metrics = build_audio_metrics(
+            pcm_frame(120),
+            is_speech=True,
+            segment_ms=30,
+            frame_ms=30,
+            source_type="microphone",
+        )
+
+        with patch("src.siminterp.gui.messagebox.askyesno", return_value=False):
+            self.assertFalse(gui._confirm_calibration_before_start())
+
+        self.assertIn("已取消启动", gui.status_var.value)
 
     def test_module_scroll_stops_at_boundaries(self) -> None:
         gui = SimInterpGUI.__new__(SimInterpGUI)

@@ -12,3 +12,4 @@ miniaudio
 huggingface_hub
 websockets
 certifi
+soundcard

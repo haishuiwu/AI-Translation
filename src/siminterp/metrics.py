@@ -25,6 +25,10 @@ class CompetitionMetricsSnapshot:
     tts_dropped_count: int = 0
     tts_failed_count: int = 0
     tts_current_text: str = ""
+    realtime_strategy: str = "normal"
+    partial_dropped_count: int = 0
+    partial_translation_interval_ms: int = 0
+    partial_asr_interval_ms: int = 0
 
 
 class CompetitionMetricsState:
@@ -50,9 +54,13 @@ class CompetitionMetricsState:
         self._tts_dropped_count = 0
         self._tts_failed_count = 0
         self._tts_current_text = ""
+        self._realtime_strategy = "normal"
+        self._partial_dropped_count = 0
+        self._partial_translation_interval_ms = 0
+        self._partial_asr_interval_ms = 0
 
     def observe_pipeline(self, metrics: PipelineMetrics) -> CompetitionMetricsSnapshot:
-        if metrics.stage == "partial_translation" and metrics.total_ms is not None:
+        if metrics.stage in {"partial_translation", "translation_partial"} and metrics.total_ms is not None:
             if self._first_partial_ms is None:
                 self._first_partial_ms = metrics.total_ms
 
@@ -86,6 +94,13 @@ class CompetitionMetricsState:
             self._tts_current_text = metrics.tts_current_text
         elif metrics.stage in {"tts_spoken", "tts_stopped", "tts_failed"}:
             self._tts_current_text = ""
+        if metrics.realtime_strategy:
+            self._realtime_strategy = metrics.realtime_strategy
+        self._partial_dropped_count = max(self._partial_dropped_count, metrics.partial_dropped_count)
+        if metrics.partial_translation_interval_ms:
+            self._partial_translation_interval_ms = metrics.partial_translation_interval_ms
+        if metrics.partial_asr_interval_ms:
+            self._partial_asr_interval_ms = metrics.partial_asr_interval_ms
 
         return self.snapshot()
 
@@ -128,4 +143,8 @@ class CompetitionMetricsState:
             tts_dropped_count=self._tts_dropped_count,
             tts_failed_count=self._tts_failed_count,
             tts_current_text=self._tts_current_text,
+            realtime_strategy=self._realtime_strategy,
+            partial_dropped_count=self._partial_dropped_count,
+            partial_translation_interval_ms=self._partial_translation_interval_ms,
+            partial_asr_interval_ms=self._partial_asr_interval_ms,
         )

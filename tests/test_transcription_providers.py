@@ -6,11 +6,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from src.siminterp.events import (
+    ASRStreamEvent,
+    STABILITY_STABILIZING,
+    STABILITY_UNSTABLE,
+    STATUS_FINAL,
+    STATUS_PARTIAL,
+)
 from src.siminterp.cli import parse_args
 from src.siminterp.config import build_config
 from src.siminterp.transcription.providers import (
+    ASREvent,
     CloudOpenAITranscriber,
     DashScopeRealtimeTranscriber,
+    StreamingCallbacks,
     create_transcriber_from_config,
 )
 
@@ -35,6 +44,9 @@ class FakeClient:
 
 
 class TranscriptionProviderTests(unittest.TestCase):
+    def test_provider_asr_event_uses_canonical_stream_event(self) -> None:
+        self.assertIs(ASREvent, ASRStreamEvent)
+
     def test_config_accepts_cloud_asr_settings_without_reusing_translation_key(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             args = parse_args(
@@ -173,6 +185,40 @@ class TranscriptionProviderTests(unittest.TestCase):
         )
 
         self.assertEqual(transcriber.language, "")
+
+    def test_dashscope_emits_canonical_asr_events_with_provider_metadata(self) -> None:
+        transcriber = DashScopeRealtimeTranscriber(
+            api_key="dashscope-key",
+            base_url="wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
+            model="qwen3-asr-flash-realtime",
+            language="en",
+        )
+        partial_events: list[ASRStreamEvent] = []
+        final_events: list[ASRStreamEvent] = []
+        transcriber._callbacks = StreamingCallbacks(
+            on_partial=partial_events.append,
+            on_final=final_events.append,
+            on_error=lambda _error: None,
+        )
+
+        transcriber._emit_transcript(
+            text="hello wor",
+            status=STATUS_PARTIAL,
+            segment_id="provider_seg_1",
+            received_at=1.0,
+        )
+        transcriber._emit_transcript(
+            text="hello world",
+            status=STATUS_FINAL,
+            segment_id="provider_seg_1",
+            received_at=1.0,
+        )
+
+        self.assertEqual(partial_events[0].provider, "dashscope_realtime")
+        self.assertEqual(partial_events[0].language, "en")
+        self.assertEqual(partial_events[0].stability, STABILITY_UNSTABLE)
+        self.assertEqual(final_events[0].status, STATUS_FINAL)
+        self.assertEqual(final_events[0].stability, STABILITY_STABILIZING)
 
     def test_missing_cloud_provider_can_fallback_to_local_when_enabled(self) -> None:
         fallback = SimpleNamespace()

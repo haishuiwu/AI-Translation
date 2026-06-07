@@ -54,6 +54,10 @@ class PipelineMetrics:
     mic_status: str = ""
     demo_status: str = ""
     tts_status: str = ""
+    realtime_strategy: str = ""
+    partial_dropped_count: int = 0
+    partial_translation_interval_ms: int = 0
+    partial_asr_interval_ms: int = 0
 
 
 def pcm16_rms(frame: bytes) -> float:
@@ -149,6 +153,8 @@ def recommendation_for_quality(quality: str, source_type: str = "unknown") -> st
         return "检测到过载削波，请降低音量。"
     if quality == "noisy":
         return "背景噪声偏高，建议降低环境噪声或改用系统/虚拟音频输入。"
+    if quality == "unstable":
+        return "输入音量波动较大，建议固定声源距离或改用系统/虚拟音频输入。"
     if source_type in {"system", "virtual"}:
         return "当前输入源适合接收电脑音频，建议让音量保持在 -45 到 -12 dBFS。"
     if source_type == "microphone":

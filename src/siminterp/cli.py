@@ -12,6 +12,7 @@ from .openai_models import (
 from .asr_presets import ASR_QUALITY_PRESETS
 from .scenario_presets import SCENARIO_PRESET_KEYS
 from .config import PRESENTATION_MODES
+from .translation.incremental import SUPPORTED_POLICIES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -180,6 +181,31 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Maximum pending transcript chunks waiting for translation before stale chunks are dropped.",
+    )
+    parser.add_argument(
+        "--incremental-translation-policy",
+        choices=SUPPORTED_POLICIES,
+        default=None,
+        help="Incremental translation policy for partial/final scheduling: fast, balanced, or accurate.",
+    )
+    parser.add_argument(
+        "--partial-translation",
+        action="store_true",
+        dest="partial_translation_enabled",
+        default=None,
+        help="Enable partial translation scheduling before final ASR results.",
+    )
+    parser.add_argument(
+        "--no-partial-translation",
+        action="store_false",
+        dest="partial_translation_enabled",
+        help="Disable partial translation while keeping final translation enabled.",
+    )
+    parser.add_argument(
+        "--partial-translation-min-interval-ms",
+        type=int,
+        default=None,
+        help="Override the policy minimum interval between partial translation calls. Use 0 for policy default.",
     )
     parser.add_argument(
         "--stop-join-timeout",
