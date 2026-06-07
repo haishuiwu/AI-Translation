@@ -23,8 +23,8 @@ PRESETS: dict[str, ASRQualityPreset] = {
         whisper_model="base.en",
         whisper_beam_size=1,
         whisper_best_of=1,
-        partial_window_seconds=4.0,
-        partial_update_interval_ms=700,
+        partial_window_seconds=1.5,
+        partial_update_interval_ms=250,
     ),
     "balanced": ASRQualityPreset(
         name="balanced",

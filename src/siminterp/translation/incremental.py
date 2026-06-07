@@ -77,10 +77,10 @@ class _PolicySettings:
 
 _SETTINGS: dict[str, _PolicySettings] = {
     POLICY_FAST: _PolicySettings(
-        min_partial_chars=24,
+        min_partial_chars=6,
         max_partial_chars=80,
-        min_partial_interval_ms=1300,
-        max_partial_queue=0,
+        min_partial_interval_ms=250,
+        max_partial_queue=1,
         final_context_chunks=4,
         partial_context_chunks=0,
     ),

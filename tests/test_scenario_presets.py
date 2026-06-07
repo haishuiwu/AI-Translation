@@ -11,6 +11,14 @@ from src.siminterp.scenario_presets import scenario_values
 
 
 class ScenarioPresetConfigTests(unittest.TestCase):
+    def test_fast_preset_is_realtime_first(self) -> None:
+        preset = scenario_values("fast")
+
+        self.assertLessEqual(preset.partial_window_seconds, 1.5)
+        self.assertLessEqual(preset.partial_update_interval_ms, 250)
+        self.assertLessEqual(preset.vad_end_silence_ms, 350)
+        self.assertLessEqual(preset.min_segment_seconds, 0.2)
+
     def test_technical_preset_fills_runtime_options(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             args = parse_args(

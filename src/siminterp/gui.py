@@ -111,7 +111,40 @@ class GuiLogger(RichLogger):
         super().log_text(text)
         self.last_transcript = text
         self.status_callback("已识别原文，等待翻译...")
-        self._append_text(self.log_widget, f"原文: {text}\n")
+
+    def log_source(
+        self,
+        *,
+        segment_id: str,
+        source_text: str,
+        status: str = "partial",
+        version: int = 1,
+        stability: str = "",
+        locked: bool = False,
+    ) -> None:
+        source_text = str(source_text or "").strip()
+        if not source_text:
+            return
+        self.last_transcript = source_text
+        if self.subtitle_enabled_getter():
+            self._emit_subtitle_callback(
+                "update",
+                segment_id,
+                source_text,
+                "",
+                status,
+                version,
+                stability,
+                locked,
+            )
+            if status == "partial":
+                self.status_callback("正在识别原文")
+            else:
+                self.status_callback("已识别原文，等待翻译")
+        elif status == "partial":
+            self.status_callback("正在识别原文，仅语音模式不显示字幕")
+        else:
+            self.status_callback("已识别原文，仅语音模式不显示字幕")
 
     def log_translation(self, *args, **kwargs) -> None:
         translated = kwargs.get("translated_text")
@@ -147,8 +180,6 @@ class GuiLogger(RichLogger):
                 self.status_callback("稳定译文已生成，等待语音播报")
             else:
                 self.status_callback("译文已更新，等待语音播报")
-        if not preview:
-            self._append_text(self.log_widget, f"译文: {translated}\n")
 
     def log_revision(
         self,
@@ -192,7 +223,6 @@ class GuiLogger(RichLogger):
             }
         )
         self.status_callback("最近字幕已自动修正")
-        self._append_text(self.log_widget, f"修正: {translated_text}\n")
 
     def _emit_subtitle_callback(
         self,
@@ -290,8 +320,8 @@ class GuiLogger(RichLogger):
         def _update():
             current = widget.get("1.0", tk.END).strip()
             if current in {
-                "识别的原文、日志信息将显示在这里...",
-                "翻译结果将实时显示在这里...",
+                "运行日志将显示在这里...",
+                "听到的内容和翻译将实时显示在这里...",
             }:
                 widget.delete("1.0", tk.END)
             widget.insert(tk.END, text)
@@ -671,7 +701,7 @@ class SimInterpGUI:
         self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#7c2d12")
         self.subtitle_area.tag_configure("subtitle_locked", foreground="#fef3c7", background="#713f12")
         self.subtitle_area.tag_configure("subtitle_bookmark", foreground="#fed7aa", background="#7c2d12")
-        self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
+        self.subtitle_area.insert(tk.END, "听到的内容和翻译将实时显示在这里...", "placeholder")
         self.subtitle_area.bind("<MouseWheel>", self._on_subtitle_mousewheel, add="+")
         self.subtitle_area.bind("<Button-4>", self._on_subtitle_mousewheel, add="+")
         self.subtitle_area.bind("<Button-5>", self._on_subtitle_mousewheel, add="+")
@@ -700,7 +730,7 @@ class SimInterpGUI:
 
         left.bind("<Configure>", update_left_region_heights, add="+")
 
-        log_card, log_header = panel(detail, "原文 / 日志", "#2563eb")
+        log_card, log_header = panel(detail, "运行日志", "#2563eb")
         log_card.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
         log_card.grid_rowconfigure(1, weight=1)
         flat_button(log_header, "清空", self.clear_logs, active="#dbeafe").grid(row=0, column=2, sticky="e")
@@ -719,7 +749,7 @@ class SimInterpGUI:
         )
         self.log_area.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 16))
         self.log_area.tag_configure("placeholder", foreground="#94a3b8")
-        self.log_area.insert(tk.END, "识别的原文、日志信息将显示在这里...", "placeholder")
+        self.log_area.insert(tk.END, "运行日志将显示在这里...", "placeholder")
 
         revision_card, revision_header = panel(detail, "修正记录", "#f59e0b")
         revision_card.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
@@ -2068,9 +2098,9 @@ class SimInterpGUI:
         )
         self.subtitle_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
         self.subtitle_area.tag_configure("placeholder", foreground="#94a3b8")
-        self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
+        self.subtitle_area.insert(tk.END, "听到的内容和翻译将实时显示在这里...", "placeholder")
 
-        log_card, log_header = card(right, 1, "原文 / 日志", "L")
+        log_card, log_header = card(right, 1, "运行日志", "L")
         tk.Button(
             log_header,
             text="清空",
@@ -2108,7 +2138,7 @@ class SimInterpGUI:
         )
         self.log_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
         self.log_area.tag_configure("placeholder", foreground="#94a3b8")
-        self.log_area.insert(tk.END, "识别的原文、日志信息将显示在这里...", "placeholder")
+        self.log_area.insert(tk.END, "运行日志将显示在这里...", "placeholder")
 
         bottom = tk.Frame(surface, bg="#ffffff", bd=0, highlightthickness=1, highlightbackground="#e2e8f0", height=66)
         bottom.grid(row=1, column=0, columnspan=2, sticky="ew")
@@ -2778,7 +2808,7 @@ class SimInterpGUI:
         log_card.pack(fill="x", expand=False)
         tk.Label(
             log_card,
-            text="原文 / 日志",
+            text="运行日志",
             bg="#ffffff",
             fg="#374151",
             font=("", 10, "bold"),
@@ -4216,18 +4246,18 @@ class SimInterpGUI:
 
     def copy_subtitles(self):
         content = self.subtitle_area.get("1.0", tk.END).strip()
-        if not content or content == "翻译结果将实时显示在这里...":
+        if not content or content == "听到的内容和翻译将实时显示在这里...":
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(content)
 
     def clear_logs(self):
         self.log_area.delete("1.0", tk.END)
-        self.log_area.insert(tk.END, "识别的原文、日志信息将显示在这里...", "placeholder")
+        self.log_area.insert(tk.END, "运行日志将显示在这里...", "placeholder")
 
     def copy_logs(self):
         content = self.log_area.get("1.0", tk.END).strip()
-        if not content or content == "识别的原文、日志信息将显示在这里...":
+        if not content or content == "运行日志将显示在这里...":
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(content)
@@ -4724,7 +4754,7 @@ class SimInterpGUI:
         previous_yview = self.subtitle_area.yview()
         should_follow_latest = self._subtitle_follow_latest or self._subtitle_is_near_bottom()
         lines = self.subtitle_buffer.render_lines(
-            show_source=self.config.subtitle_bilingual,
+            show_source=True,
             show_stability=bool(getattr(self.config, "subtitle_show_stability", True)),
         )
         signature = self._build_subtitle_render_signature(lines)
@@ -4743,7 +4773,7 @@ class SimInterpGUI:
                     if line.text:
                         self.subtitle_area.insert(tk.END, line.text, f"subtitle_{line.role}")
             else:
-                self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
+                self.subtitle_area.insert(tk.END, "听到的内容和翻译将实时显示在这里...", "placeholder")
         finally:
             self._rendering_subtitles = False
         self._subtitle_render_signature = signature

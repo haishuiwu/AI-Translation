@@ -34,21 +34,24 @@ class IncrementalTranslationPolicyTests(unittest.TestCase):
         self.assertEqual(decision.context_chunks, ("chunk 4", "chunk 5", "chunk 6", "chunk 7"))
         self.assertEqual(decision.reason, "final_always_translate")
 
-    def test_fast_policy_translates_fewer_partials_than_accurate(self) -> None:
+    def test_fast_policy_allows_short_partials_earlier(self) -> None:
         request = TranslationRequest(
-            text="This is a short live partial",
+            text="Deploy",
             status=STATUS_PARTIAL,
-            now=10.6,
+            now=10.3,
             last_partial_translation_at=10.0,
         )
 
         fast_decision = IncrementalTranslationPolicy(POLICY_FAST).decide(request)
+        balanced_decision = IncrementalTranslationPolicy(POLICY_BALANCED).decide(request)
         accurate_decision = IncrementalTranslationPolicy(POLICY_ACCURATE).decide(request)
 
-        self.assertFalse(fast_decision.should_translate)
-        self.assertEqual(fast_decision.reason, "partial_too_frequent")
-        self.assertTrue(accurate_decision.should_translate)
-        self.assertEqual(accurate_decision.reason, "partial_allowed")
+        self.assertTrue(fast_decision.should_translate)
+        self.assertEqual(fast_decision.reason, "partial_allowed")
+        self.assertFalse(balanced_decision.should_translate)
+        self.assertEqual(balanced_decision.reason, "partial_too_short")
+        self.assertFalse(accurate_decision.should_translate)
+        self.assertEqual(accurate_decision.reason, "partial_too_short")
 
     def test_partial_decision_enforces_queue_backlog_before_translation(self) -> None:
         policy = IncrementalTranslationPolicy(POLICY_BALANCED)

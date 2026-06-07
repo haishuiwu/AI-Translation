@@ -108,6 +108,31 @@ class QueueLogger:
         )
 
 
+class SourceDisplayLogger(QueueLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.sources: list[dict[str, object]] = []
+
+    def log_source(
+        self,
+        *,
+        segment_id: str,
+        source_text: str,
+        status: str = "partial",
+        version: int = 1,
+        stability: str = "",
+    ) -> None:
+        self.sources.append(
+            {
+                "segment_id": segment_id,
+                "source_text": source_text,
+                "status": status,
+                "version": version,
+                "stability": stability,
+            }
+        )
+
+
 class ASRRevisionTranslator:
     def __init__(self) -> None:
         self.translation_calls: list[str] = []
@@ -782,6 +807,44 @@ class PipelineQueueTests(unittest.TestCase):
 
         self.assertFalse(pipeline.is_paused)
         self.assertIn("Resumed", logger.panels[-1][0])
+
+    def test_partial_asr_logs_source_display_before_translation(self) -> None:
+        config = SimpleNamespace(
+            enable_translation=False,
+            enable_tts=False,
+            presentation_mode="subtitle_only",
+            chunk_history=5,
+            correction_window=3,
+            correction_enabled=False,
+            asr_correction_enabled=False,
+            stop_join_timeout=0.2,
+        )
+        logger = SourceDisplayLogger()
+        pipeline = InterpretationPipeline(
+            config=config,  # type: ignore[arg-type]
+            logger=logger,  # type: ignore[arg-type]
+            transcriber=DummyTranscriber(),  # type: ignore[arg-type]
+        )
+        segment_id = pipeline._ensure_active_partial_id()
+
+        pipeline.transcription_queue.put(
+            TranscriptItem(
+                text="hello wor",
+                received_at=time.monotonic(),
+                segment_id=segment_id,
+                status=STATUS_PARTIAL,
+                version=pipeline._current_segment_version(segment_id),
+                stability="unstable",
+            )
+        )
+        pipeline.transcription_queue.put(None)
+
+        pipeline._transcription_worker()
+
+        self.assertEqual(len(logger.sources), 1)
+        self.assertEqual(logger.sources[0]["segment_id"], segment_id)
+        self.assertEqual(logger.sources[0]["source_text"], "hello wor")
+        self.assertEqual(logger.sources[0]["status"], STATUS_PARTIAL)
 
     def test_asr_correction_retranslates_and_logs_revision(self) -> None:
         config = SimpleNamespace(

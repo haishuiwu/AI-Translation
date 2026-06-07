@@ -54,6 +54,39 @@ class SubtitleBufferTests(unittest.TestCase):
         self.assertIn("你好，世界", rendered)
         self.assertNotIn("[临时]", rendered)
 
+    def test_source_only_entry_renders_before_translation_arrives(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3)
+
+        buffer.update("seg_000001", "hello wor", "", "partial")
+
+        entries = buffer.entries()
+        rendered = buffer.render(show_source=True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].source_text, "hello wor")
+        self.assertEqual(entries[0].translated_text, "")
+        self.assertIn("hello wor", rendered)
+        self.assertNotIn("[临时]", rendered)
+
+        buffer.update("seg_000001", "hello world", "你好，世界", "final", version=2)
+
+        entries = buffer.entries()
+        rendered = buffer.render(show_source=True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].source_text, "hello world")
+        self.assertEqual(entries[0].translated_text, "你好，世界")
+        self.assertIn("hello world", rendered)
+        self.assertIn("你好，世界", rendered)
+
+    def test_source_only_final_update_preserves_existing_translation(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3)
+
+        buffer.update("seg_000001", "hello wor", "你好 wor", "partial")
+        buffer.update("seg_000001", "hello world", "", "final", version=2)
+
+        entries = buffer.entries()
+        self.assertEqual(entries[0].source_text, "hello world")
+        self.assertEqual(entries[0].translated_text, "你好 wor")
+
     def test_render_lines_preserve_status_roles(self) -> None:
         buffer = SubtitleBuffer(max_lines=3)
 

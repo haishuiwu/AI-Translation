@@ -63,10 +63,11 @@ class SubtitleBuffer:
     ) -> List[SubtitleEntry]:
         translated = translated_text.strip()
         segment_id = segment_id.strip()
+        source = source_text.strip()
         if any(entry.segment_id == segment_id for entry in self._entries):
             return self.update(
                 segment_id,
-                source_text,
+                source,
                 translated,
                 status,
                 version=version,
@@ -75,11 +76,11 @@ class SubtitleBuffer:
                 bookmark=bookmark,
                 bookmark_note=bookmark_note,
             )
-        if translated:
+        if segment_id and (source or translated):
             self._entries.append(
                 SubtitleEntry(
                     segment_id,
-                    source_text.strip(),
+                    source,
                     translated,
                     status,
                     max(1, int(version)),
@@ -103,8 +104,9 @@ class SubtitleBuffer:
         bookmark: bool | None = None,
         bookmark_note: str | None = None,
     ) -> List[SubtitleEntry]:
+        source = source_text.strip()
         translated = translated_text.strip()
-        if not segment_id or not translated:
+        if not segment_id or not (source or translated):
             return self.entries()
         version = max(1, int(version))
         found = False
@@ -119,11 +121,12 @@ class SubtitleBuffer:
                     next_locked = entry.locked if locked is None else bool(locked)
                     next_bookmark = entry.bookmark if bookmark is None else bool(bookmark)
                     next_bookmark_note = entry.bookmark_note if bookmark_note is None else str(bookmark_note or "").strip()
+                    next_translated = translated or entry.translated_text
                     updated.append(
                         SubtitleEntry(
                             segment_id,
-                            source_text.strip(),
-                            translated,
+                            source or entry.source_text,
+                            next_translated,
                             status,
                             version,
                             self._normalize_stability(stability, status),
@@ -140,7 +143,7 @@ class SubtitleBuffer:
             self._entries.append(
                 SubtitleEntry(
                     segment_id,
-                    source_text.strip(),
+                    source,
                     translated,
                     status,
                     version,
@@ -226,6 +229,8 @@ class SubtitleBuffer:
 
     def _entry_display_text(self, entry: SubtitleEntry, *, show_stability: bool = True) -> tuple[str, str]:
         bookmark_prefix = "[书签] " if entry.bookmark else ""
+        if not entry.translated_text.strip():
+            return "", "unstable" if entry.status == "partial" else "translated"
         if entry.locked:
             return f"{bookmark_prefix}[已锁定] {entry.translated_text}", "locked"
         if entry.status == "revised":

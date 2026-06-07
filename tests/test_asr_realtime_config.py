@@ -11,6 +11,14 @@ from src.siminterp.config import build_config
 
 
 class ASRRealtimeConfigTests(unittest.TestCase):
+    def test_realtime_asr_preset_uses_low_latency_partial_settings(self) -> None:
+        preset = preset_values("realtime")
+
+        self.assertLessEqual(preset.partial_window_seconds, 1.5)
+        self.assertLessEqual(preset.partial_update_interval_ms, 250)
+        self.assertEqual(preset.whisper_beam_size, 1)
+        self.assertEqual(preset.whisper_best_of, 1)
+
     def test_subtitle_font_size_allows_smaller_readable_values(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             args = parse_args(

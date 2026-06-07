@@ -796,6 +796,9 @@ class InterpretationPipeline:
                 continue
             text = item.text if isinstance(item, TranscriptItem) else item
             status = item.status if isinstance(item, TranscriptItem) else "final"
+            if isinstance(item, TranscriptItem) and not item.segment_id:
+                item.segment_id = self.segment_consolidator.begin_partial().segment_id
+                item.version = self._current_segment_version(item.segment_id)
             if isinstance(item, TranscriptItem) and self._is_stale_transcript_item(item):
                 self._log_stale_event(item, "transcription")
                 self.transcription_queue.task_done()
@@ -804,16 +807,39 @@ class InterpretationPipeline:
                 if not self._accepts_partial(item.segment_id):
                     self.transcription_queue.task_done()
                     continue
-                self.logger.log_text(f"原文(临时): {text}")
+                self._log_source_transcript(item, text, status)
             else:
-                log_transcript = getattr(self.logger, "log_transcript", None)
-                if callable(log_transcript):
-                    log_transcript(text)
+                if isinstance(item, TranscriptItem):
+                    self._log_source_transcript(item, text, status)
                 else:
-                    self.logger.log_text(text)
+                    log_transcript = getattr(self.logger, "log_transcript", None)
+                    if callable(log_transcript):
+                        log_transcript(text)
+                    else:
+                        self.logger.log_text(text)
             if self.translation_queue is not None:
                 self._enqueue_translation(item)
             self.transcription_queue.task_done()
+
+    def _log_source_transcript(self, item: TranscriptItem, text: str, status: str) -> None:
+        log_source = getattr(self.logger, "log_source", None)
+        if callable(log_source):
+            log_source(
+                segment_id=item.segment_id,
+                source_text=text,
+                status=status,
+                version=item.version,
+                stability=item.stability,
+            )
+            return
+        if status == STATUS_PARTIAL:
+            self.logger.log_text(f"原文(临时): {text}")
+            return
+        log_transcript = getattr(self.logger, "log_transcript", None)
+        if callable(log_transcript):
+            log_transcript(text)
+        else:
+            self.logger.log_text(text)
 
     def _enqueue_translation(self, item: Union[str, TranscriptItem]) -> None:
         assert self.translation_queue is not None

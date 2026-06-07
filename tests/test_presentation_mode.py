@@ -167,8 +167,42 @@ class PresentationModeTests(unittest.TestCase):
             )
 
         self.assertEqual(subtitle_events, [])
-        self.assertIn("译文: 你好", log_widget.content)
+        self.assertNotIn("译文: 你好", log_widget.content)
         self.assertIn("等待语音播报", statuses[-1])
+
+    def test_gui_logger_emits_source_to_subtitle_without_log_body(self) -> None:
+        subtitle_events: list[tuple[tuple, dict]] = []
+        statuses: list[str] = []
+        log_widget = FakeTextWidget()
+
+        def subtitle_callback(*event, **metadata):
+            subtitle_events.append((event, metadata))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            logger = GuiLogger(
+                Path(temp_dir) / "log.txt",
+                log_widget,
+                subtitle_callback,
+                lambda _record: None,
+                lambda _record: None,
+                statuses.append,
+                lambda _metrics: None,
+                lambda _metrics: None,
+                subtitle_enabled_getter=lambda: True,
+            )
+
+            logger.log_source(
+                segment_id="seg_000001",
+                source_text="hello wor",
+                status="partial",
+                version=3,
+                stability="unstable",
+            )
+
+        self.assertEqual(subtitle_events[0][0], ("update", "seg_000001", "hello wor", "", "partial"))
+        self.assertEqual(subtitle_events[0][1]["version"], 3)
+        self.assertEqual(log_widget.content, "")
+        self.assertIn("正在识别原文", statuses[-1])
 
     def test_gui_logger_keeps_subtitle_callback_when_subtitles_are_enabled(self) -> None:
         subtitle_events: list[tuple[str, str, str, str, str]] = []
