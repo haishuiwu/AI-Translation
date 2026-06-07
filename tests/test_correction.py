@@ -30,6 +30,7 @@ class CorrectionTests(unittest.TestCase):
         self.assertEqual(len(revisions), 1)
         self.assertEqual(revisions[0]["segment_id"], "seg_000001")
         self.assertTrue(revisions[0]["changed"])
+        self.assertEqual(revisions[0]["reason"], "")
 
     def test_parse_revision_payload_rejects_non_json(self) -> None:
         with self.assertRaises(CorrectionParseError):
@@ -41,7 +42,8 @@ class CorrectionTests(unittest.TestCase):
         store.add("platform", "平台")
         payload = (
             '[{"segment_id":"%s","source_text":"kubernetes",'
-            '"translated_text":"Kubernetes","changed":true}]'
+            '"translated_text":"Kubernetes","changed":true,'
+            '"reason":"technical term correction"}]'
         ) % first.segment_id
         engine = CorrectionEngine(FakeTranslator(payload), window=2)  # type: ignore[arg-type]
 
@@ -62,6 +64,7 @@ class CorrectionTests(unittest.TestCase):
         self.assertEqual(record.revised_source_text, "kubernetes")
         self.assertEqual(record.previous_translated_text, "库伯内特斯")
         self.assertEqual(record.revised_translated_text, "Kubernetes")
+        self.assertEqual(record.reason, "technical term correction")
 
 
 if __name__ == "__main__":

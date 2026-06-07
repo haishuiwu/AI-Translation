@@ -139,6 +139,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show source text above Chinese subtitles.",
     )
     parser.add_argument(
+        "--hide-subtitle-stability",
+        action="store_false",
+        dest="subtitle_show_stability",
+        default=None,
+        help="Hide realtime stability markers such as temporary and revised labels in subtitle text.",
+    )
+    parser.add_argument(
         "--subtitle-window-not-top",
         action="store_false",
         dest="subtitle_always_on_top",
@@ -151,6 +158,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="asr_correction_enabled",
         default=True,
         help="Disable automatic correction of recent ASR source transcripts.",
+    )
+    parser.add_argument(
+        "--no-segment-versioning",
+        action="store_true",
+        dest="segment_versioning_disabled",
+        help="Disable V2 segment version checks and stale-event protection.",
     )
     parser.add_argument(
         "--asr-correction-window",
@@ -169,6 +182,31 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         dest="correction_enabled",
         help="Disable automatic correction of recent subtitle lines.",
+    )
+    parser.add_argument(
+        "--revision-ignore-locked",
+        action="store_false",
+        dest="revision_respect_locked_segments",
+        default=None,
+        help="Allow revision components to ignore locked-segment protection where supported.",
+    )
+    parser.add_argument(
+        "--no-revision-reason",
+        action="store_true",
+        dest="revision_reason_disabled",
+        help="Do not request/display structured reasons for automatic revisions.",
+    )
+    parser.add_argument(
+        "--no-revision-undo",
+        action="store_true",
+        dest="revision_undo_disabled",
+        help="Disable GUI undo for the latest automatic revision.",
+    )
+    parser.add_argument(
+        "--revision-large-change-threshold",
+        type=float,
+        default=None,
+        help="Ratio threshold from 0.0 to 1.0 used to mark a revision as a large change.",
     )
     parser.add_argument(
         "--correction-window",
@@ -206,6 +244,32 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Override the policy minimum interval between partial translation calls. Use 0 for policy default.",
+    )
+    parser.add_argument(
+        "--streaming-translation",
+        action="store_true",
+        dest="streaming_translation_enabled",
+        default=None,
+        help="Stream translation tokens into the subtitle view as they arrive.",
+    )
+    parser.add_argument(
+        "--no-streaming-translation",
+        action="store_false",
+        dest="streaming_translation_enabled",
+        help="Disable token-level streaming subtitle previews for translation.",
+    )
+    parser.add_argument(
+        "--translation-stream-update-interval-ms",
+        type=int,
+        default=None,
+        help="Minimum interval between streaming subtitle preview updates.",
+    )
+    parser.add_argument(
+        "--no-adaptive-realtime",
+        action="store_false",
+        dest="adaptive_realtime_enabled",
+        default=None,
+        help="Disable adaptive partial ASR/translation throttling under realtime pressure.",
     )
     parser.add_argument(
         "--stop-join-timeout",
@@ -276,9 +340,80 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum stable translation speech tasks kept before older speech tasks are dropped.",
     )
     parser.add_argument(
+        "--tts-delay-buffer-ms",
+        type=int,
+        default=None,
+        help="Milliseconds to buffer stable translations before speaking, allowing near-term revisions to replace them.",
+    )
+    parser.add_argument(
+        "--no-tts-compaction",
+        action="store_true",
+        dest="tts_compaction_disabled",
+        help="Disable dropping old speech tasks when the TTS queue is full.",
+    )
+    parser.add_argument(
+        "--tts-adaptive-speed",
+        action="store_true",
+        dest="tts_adaptive_speed_enabled",
+        help="Slightly speed up TTS playback while speech backlog is present.",
+    )
+    parser.add_argument(
+        "--no-voice-crosstalk-confirmation",
+        action="store_true",
+        dest="voice_crosstalk_confirmation_disabled",
+        help="Do not require confirmation for high-risk microphone plus speaker voice output.",
+    )
+    parser.add_argument(
         "--tts-speak-revisions",
         action="store_true",
         help="Speak revised translations even when an earlier version of the same segment has already started playing.",
+    )
+    parser.add_argument(
+        "--no-session-search",
+        action="store_true",
+        dest="session_search_disabled",
+        help="Disable session-memory search features where exposed by the UI.",
+    )
+    parser.add_argument(
+        "--no-session-qa",
+        action="store_true",
+        dest="session_qa_disabled",
+        help="Disable grounded Q&A over the current session.",
+    )
+    parser.add_argument(
+        "--no-export-markdown",
+        action="store_true",
+        dest="export_markdown_disabled",
+        help="Skip Markdown when exporting session reports.",
+    )
+    parser.add_argument(
+        "--no-export-html",
+        action="store_true",
+        dest="export_html_disabled",
+        help="Skip self-contained HTML when exporting session reports.",
+    )
+    parser.add_argument(
+        "--evaluation-report",
+        action="store_true",
+        help="Generate a lightweight V2 evaluation fixture readiness report and exit.",
+    )
+    parser.add_argument(
+        "--evaluation-manifest",
+        dest="evaluation_manifest_path",
+        help="Path to the evaluation fixture manifest. Defaults to tests/fixtures/evaluation_manifest.json.",
+    )
+    parser.add_argument(
+        "--evaluation-output-dir",
+        help="Directory for evaluation report JSON and Markdown outputs.",
+    )
+    parser.add_argument(
+        "--evaluation-compare-baseline",
+        help="Optional baseline evaluation JSON report path for regression comparison.",
+    )
+    parser.add_argument(
+        "--evaluation-run-id",
+        default=None,
+        help="Run identifier used in generated evaluation reports.",
     )
     parser.add_argument(
         "--transcriber",

@@ -66,6 +66,7 @@ def parse_revision_payload(raw_response: str, allowed_ids: set[str]) -> list[dic
                 "source_text": str(item.get("source_text", "")).strip(),
                 "translated_text": str(item.get("translated_text", "")).strip(),
                 "changed": bool(item.get("changed", False)),
+                "reason": str(item.get("reason", "")).strip(),
             }
         )
     return revisions

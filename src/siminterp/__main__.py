@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from openai import OpenAI
 from rich.console import Console
 
@@ -59,6 +61,27 @@ def main() -> None:
     if args.list_devices:
         console = Console()
         print_devices(console)
+        return
+
+    if getattr(args, "evaluation_report", False):
+        from .evaluation import build_fixture_readiness_evaluation_report, load_evaluation_manifest
+        from .exporters import export_evaluation_report
+
+        manifest_path = Path(args.evaluation_manifest_path or "tests/fixtures/evaluation_manifest.json").expanduser()
+        output_dir = Path(args.evaluation_output_dir or "eval/reports").expanduser()
+        manifest = load_evaluation_manifest(manifest_path)
+        report = build_fixture_readiness_evaluation_report(
+            manifest,
+            config={
+                "evaluation_manifest_path": manifest_path,
+                "evaluation_output_dir": output_dir,
+                "evaluation_compare_baseline": args.evaluation_compare_baseline or "",
+            },
+            run_id=args.evaluation_run_id or "fixture-readiness",
+            baseline_report_path=args.evaluation_compare_baseline,
+        )
+        result = export_evaluation_report(report, output_dir, basename=args.evaluation_run_id or "evaluation-report")
+        Console().print(f"Evaluation report written to {result.directory}")
         return
 
     config = build_config(args)

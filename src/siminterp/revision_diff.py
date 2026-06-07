@@ -17,6 +17,21 @@ class InlineDiff:
     after: tuple[DiffChunk, ...]
 
 
+REVISION_MINOR = "minor"
+REVISION_MAJOR = "major"
+
+
+@dataclass(frozen=True, slots=True)
+class RevisionImpact:
+    level: str
+    changed_chars: int
+    ratio: float
+
+    @property
+    def is_major(self) -> bool:
+        return self.level == REVISION_MAJOR
+
+
 def build_inline_diff(previous: str, revised: str) -> InlineDiff:
     """Return display-friendly diff chunks for a before/after text pair."""
 
@@ -52,8 +67,39 @@ def changed_text(chunks: tuple[DiffChunk, ...]) -> str:
     return "".join(chunk.text for chunk in chunks[start:end]).strip()
 
 
+def classify_revision_change(previous: str, revised: str, *, major_ratio_threshold: float = 0.45) -> RevisionImpact:
+    diff = build_inline_diff(previous, revised)
+    changed_before = _changed_char_count(diff.before)
+    changed_after = _changed_char_count(diff.after)
+    changed_chars = max(changed_before, changed_after)
+    total_chars = max(len(str(previous or "").strip()), len(str(revised or "").strip()), 1)
+    ratio = changed_chars / total_chars
+    threshold = max(0.0, min(1.0, float(major_ratio_threshold)))
+    level = REVISION_MAJOR if changed_chars >= 24 or ratio >= threshold else REVISION_MINOR
+    return RevisionImpact(level=level, changed_chars=changed_chars, ratio=ratio)
+
+
+def strongest_revision_impact(
+    *pairs: tuple[str, str],
+    major_ratio_threshold: float = 0.45,
+) -> RevisionImpact:
+    impacts = [
+        classify_revision_change(previous, revised, major_ratio_threshold=major_ratio_threshold)
+        for previous, revised in pairs
+        if previous != revised
+    ]
+    if not impacts:
+        return RevisionImpact(level=REVISION_MINOR, changed_chars=0, ratio=0.0)
+    impacts.sort(key=lambda impact: (impact.is_major, impact.changed_chars, impact.ratio), reverse=True)
+    return impacts[0]
+
+
 def _tokenize(text: str) -> list[str]:
     return re.findall(r"\s+|[A-Za-z0-9_]+|.", str(text or ""), flags=re.DOTALL)
+
+
+def _changed_char_count(chunks: tuple[DiffChunk, ...]) -> int:
+    return sum(len(chunk.text.strip()) for chunk in chunks if chunk.changed)
 
 
 def _append_chunk(chunks: list[DiffChunk], text: str, *, changed: bool) -> None:

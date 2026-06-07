@@ -15,6 +15,7 @@ class RevisionRecord:
     revised_source_text: str
     previous_translated_text: str
     revised_translated_text: str
+    reason: str = ""
     created_at: datetime = field(default_factory=datetime.now)
 
 
@@ -34,6 +35,8 @@ class Segment:
     provider: str = ""
     confidence: float | None = None
     revision_count: int = 0
+    bookmark: bool = False
+    bookmark_note: str = ""
     revision_history: list[RevisionRecord] = field(default_factory=list)
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
@@ -52,6 +55,7 @@ class RevisionSnapshot:
     revised_source_text: str
     previous_translated_text: str
     revised_translated_text: str
+    reason: str
     created_at: datetime
 
 
@@ -71,6 +75,8 @@ class SegmentSnapshot:
     provider: str
     confidence: float | None
     revision_count: int
+    bookmark: bool
+    bookmark_note: str
     created_at: datetime
     updated_at: datetime
     revision_history: tuple[RevisionSnapshot, ...] = ()
@@ -252,6 +258,7 @@ class SegmentStore:
                     revised_source_text=revision.revised_source_text,
                     previous_translated_text=revision.previous_translated_text,
                     revised_translated_text=revision.revised_translated_text,
+                    reason=revision.reason,
                     created_at=revision.created_at,
                 )
                 for revision in segment.revision_history
@@ -272,6 +279,8 @@ class SegmentStore:
                     provider=segment.provider,
                     confidence=segment.confidence,
                     revision_count=segment.revision_count,
+                    bookmark=segment.bookmark,
+                    bookmark_note=segment.bookmark_note,
                     created_at=segment.created_at,
                     updated_at=segment.updated_at,
                     revision_history=revisions,
@@ -342,6 +351,7 @@ class SegmentStore:
                     revised_source_text=segment.source_text,
                     previous_translated_text=previous_translated_text,
                     revised_translated_text=segment.translated_text,
+                    reason=str(revision.get("reason", "")).strip(),
                 )
             )
             segment.updated_at = datetime.now()
@@ -385,6 +395,7 @@ class SegmentStore:
                     revised_source_text=segment.source_text,
                     previous_translated_text=previous_translated_text,
                     revised_translated_text=segment.translated_text,
+                    reason=str(revision.get("reason", "")).strip(),
                 )
             )
             segment.updated_at = datetime.now()
@@ -409,6 +420,26 @@ class SegmentStore:
             segment.updated_at = datetime.now()
         return segment
 
+    def undo_latest_revision(self, segment_id: str) -> Segment | None:
+        segment = self._find(segment_id)
+        if segment is None or not segment.revision_history:
+            return None
+        latest = segment.revision_history.pop()
+        previous_source_text = segment.source_text
+        previous_translated_text = segment.translated_text
+        segment.source_text = latest.previous_source_text
+        segment.translated_text = latest.previous_translated_text
+        segment.status = "revised" if segment.revision_history else "translated"
+        segment.stability = STABILITY_STABILIZING
+        segment.version += 1
+        if segment.source_text != previous_source_text:
+            segment.source_version += 1
+        if segment.translated_text != previous_translated_text:
+            segment.translation_version += 1
+        segment.revision_count = max(0, segment.revision_count - 1)
+        segment.updated_at = datetime.now()
+        return segment
+
     def lock(self, segment_id: str) -> bool:
         segment = self._find(segment_id)
         if segment is None:
@@ -430,6 +461,32 @@ class SegmentStore:
             segment.version += 1
             segment.updated_at = datetime.now()
         return True
+
+    def set_bookmark(self, segment_id: str, note: str = "") -> Segment | None:
+        segment = self._find(segment_id)
+        if segment is None:
+            return None
+        previous_bookmark = segment.bookmark
+        previous_note = segment.bookmark_note
+        segment.bookmark = True
+        segment.bookmark_note = str(note or "").strip()
+        if not previous_bookmark or segment.bookmark_note != previous_note:
+            segment.version += 1
+            segment.updated_at = datetime.now()
+        return segment
+
+    def clear_bookmark(self, segment_id: str) -> Segment | None:
+        segment = self._find(segment_id)
+        if segment is None:
+            return None
+        previous_bookmark = segment.bookmark
+        previous_note = segment.bookmark_note
+        segment.bookmark = False
+        segment.bookmark_note = ""
+        if previous_bookmark or previous_note:
+            segment.version += 1
+            segment.updated_at = datetime.now()
+        return segment
 
     def _find(self, segment_id: str) -> Segment | None:
         segment_id = segment_id.strip()

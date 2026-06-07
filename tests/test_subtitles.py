@@ -68,6 +68,18 @@ class SubtitleBufferTests(unittest.TestCase):
         self.assertEqual(lines[1].role, "revised")
         self.assertIn("[已修正]", lines[1].text)
 
+    def test_render_can_hide_stability_markers_without_losing_roles(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3)
+
+        buffer.update("seg_000001", "hello wor", "你好 wor", "partial")
+        buffer.update("seg_000001", "hello world", "你好，世界。", "revised")
+
+        lines = buffer.render_lines(show_stability=False)
+
+        self.assertEqual(lines[0].role, "revised")
+        self.assertEqual(lines[0].text, "你好，世界。")
+        self.assertNotIn("[已修正]", lines[0].text)
+
     def test_render_session_lines_are_not_limited_by_recent_line_count(self) -> None:
         buffer = SubtitleBuffer(max_lines=3)
         for index in range(5):
@@ -80,6 +92,52 @@ class SubtitleBufferTests(unittest.TestCase):
         self.assertIn("译文4", rendered)
         self.assertNotIn("译文0", recent)
         self.assertIn("译文4", recent)
+
+    def test_recent_partial_does_not_push_out_stable_translations(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3, line_char_limit=12)
+        buffer.append("seg_1", "source one", "稳定译文一", "final")
+        buffer.append("seg_2", "source two", "稳定译文二", "final")
+        buffer.update(
+            "seg_3",
+            "partial source",
+            "这是一个很长很长很长的临时译文会被截短",
+            "partial",
+        )
+
+        lines = buffer.render_recent_lines(show_source=False)
+        text_lines = [line for line in lines if line.text and line.role != "spacer"]
+
+        self.assertLessEqual(len(text_lines), 3)
+        self.assertIn("稳定译文一", [line.text for line in text_lines])
+        self.assertIn("稳定译文二", [line.text for line in text_lines])
+        self.assertEqual(text_lines[-1].role, "unstable")
+        self.assertTrue(text_lines[-1].text.startswith("[临时]"))
+
+    def test_bilingual_recent_partial_keeps_translation_when_trimmed(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3, line_char_limit=12)
+        buffer.append("seg_1", "source one", "稳定译文一", "final")
+        buffer.append("seg_2", "source two", "稳定译文二", "final")
+        buffer.update(
+            "seg_3",
+            "partial source should be lower priority",
+            "这是一个很长很长很长的临时译文",
+            "partial",
+        )
+
+        lines = buffer.render_recent_lines(show_source=True)
+        text_lines = [line for line in lines if line.text and line.role != "spacer"]
+
+        self.assertLessEqual(len(text_lines), 6)
+        self.assertTrue(any(line.role == "unstable" and line.text.startswith("[临时]") for line in text_lines))
+
+    def test_recent_lines_wrap_long_text_to_configured_limit(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3, line_char_limit=10)
+        buffer.append("seg_1", "source one", "abcdefghij klmnopqrst uvwxyz", "final")
+
+        text_lines = [line for line in buffer.render_recent_lines() if line.text]
+
+        self.assertTrue(text_lines)
+        self.assertTrue(all(len(line.text) <= buffer.line_char_limit for line in text_lines))
 
     def test_set_max_lines_does_not_drop_session_entries(self) -> None:
         buffer = SubtitleBuffer(max_lines=3)
@@ -150,6 +208,27 @@ class SubtitleBufferTests(unittest.TestCase):
         self.assertEqual(entries[0].stability, STABILITY_STABLE)
         self.assertEqual(lines[0].role, "locked")
         self.assertIn("[已锁定] 最终译文", lines[0].text)
+
+    def test_bookmarked_entry_renders_marker_and_preserves_note(self) -> None:
+        buffer = SubtitleBuffer(max_lines=3)
+
+        buffer.update(
+            "seg_1",
+            "source final",
+            "最终译文",
+            "final",
+            version=2,
+            stability=STABILITY_STABLE,
+            bookmark=True,
+            bookmark_note="review this",
+        )
+
+        entries = buffer.entries()
+        lines = buffer.render_lines()
+        self.assertTrue(entries[0].bookmark)
+        self.assertEqual(entries[0].bookmark_note, "review this")
+        self.assertEqual(lines[0].role, "bookmark")
+        self.assertIn("[书签] 最终译文", lines[0].text)
 
     def test_locked_entry_ignores_plain_update_until_explicit_unlock(self) -> None:
         buffer = SubtitleBuffer(max_lines=3)

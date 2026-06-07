@@ -11,11 +11,16 @@ from .asr_presets import normalize_asr_preset, preset_values
 from .demo import REALTIME_DEMO_SETTINGS
 from .languages import normalize_language_code
 from .openai_models import DEFAULT_TTS_MODEL, DEFAULT_TRANSLATION_MODEL
+from .presentation import (
+    PRESENTATION_MODE_VALUES,
+    normalize_presentation_mode as _normalize_presentation_mode,
+    presentation_flags as _presentation_flags,
+)
 from .scenario_presets import normalize_scenario_preset, scenario_values
 from .translation.incremental import normalize_translation_policy
 
 
-PRESENTATION_MODES: tuple[str, ...] = ("subtitle_only", "voice_only", "subtitle_voice")
+PRESENTATION_MODES: tuple[str, ...] = PRESENTATION_MODE_VALUES
 
 
 @dataclass(slots=True)
@@ -49,6 +54,9 @@ class AppConfig:
     tts_provider: str
     tts_model: str
     tts_queue_max: int
+    tts_delay_buffer_ms: int
+    tts_compaction_enabled: bool
+    tts_adaptive_speed_enabled: bool
     tts_speak_revisions: bool
     asr_provider: str
     cloud_asr_api_key: Optional[str]
@@ -96,11 +104,28 @@ class AppConfig:
     incremental_translation_policy: str
     partial_translation_enabled: bool
     partial_translation_min_interval_ms: int
+    streaming_translation_enabled: bool
+    translation_stream_update_interval_ms: int
+    adaptive_realtime_enabled: bool
     stop_join_timeout: float
+    enable_segment_versioning: bool = True
+    subtitle_show_stability: bool = True
+    revision_respect_locked_segments: bool = True
+    revision_reason_enabled: bool = True
+    revision_undo_enabled: bool = True
+    revision_large_change_threshold: float = 0.45
+    session_search_enabled: bool = True
+    session_qa_enabled: bool = True
+    export_markdown_enabled: bool = True
+    export_html_enabled: bool = True
+    evaluation_manifest_path: Path = Path("tests/fixtures/evaluation_manifest.json")
+    evaluation_output_dir: Path = Path("eval/reports")
+    evaluation_compare_baseline: Optional[Path] = None
     input_source_mode: str = "device"
     audio_calibration_seconds: float = 3.0
     audio_quality_warning_enabled: bool = True
     enable_loopback_input: bool = False
+    voice_crosstalk_confirmation_required: bool = True
 
 
 def load_environment() -> None:
@@ -217,11 +242,90 @@ def build_config(args) -> AppConfig:
             )
         ),
     )
+    streaming_translation_arg = getattr(args, "streaming_translation_enabled", None)
+    if streaming_translation_arg is None:
+        streaming_translation_enabled = _env_bool("STREAMING_TRANSLATION_ENABLED", True)
+    else:
+        streaming_translation_enabled = bool(streaming_translation_arg)
+    if _env_truthy("STREAMING_TRANSLATION_DISABLED"):
+        streaming_translation_enabled = False
+    translation_stream_update_interval_ms = max(
+        0,
+        int(
+            _value_or_default(
+                getattr(args, "translation_stream_update_interval_ms", None),
+                os.getenv("TRANSLATION_STREAM_UPDATE_INTERVAL_MS") or 80,
+            )
+        ),
+    )
+    adaptive_realtime_enabled = _env_bool("ADAPTIVE_REALTIME_ENABLED", True)
+    adaptive_arg = getattr(args, "adaptive_realtime_enabled", None)
+    if adaptive_arg is not None:
+        adaptive_realtime_enabled = bool(adaptive_arg)
+    if _env_truthy("ADAPTIVE_REALTIME_DISABLED"):
+        adaptive_realtime_enabled = False
     stop_join_timeout = max(0.2, float(getattr(args, "stop_join_timeout", 0.8)))
+    enable_segment_versioning = not (
+        bool(getattr(args, "segment_versioning_disabled", False)) or _env_truthy("SEGMENT_VERSIONING_DISABLED")
+    )
+    subtitle_show_stability_arg = getattr(args, "subtitle_show_stability", None)
+    subtitle_show_stability = _env_bool("SUBTITLE_SHOW_STABILITY", True)
+    if subtitle_show_stability_arg is not None:
+        subtitle_show_stability = bool(subtitle_show_stability_arg)
+    revision_respect_arg = getattr(args, "revision_respect_locked_segments", None)
+    revision_respect_locked_segments = _env_bool("REVISION_RESPECT_LOCKED_SEGMENTS", True)
+    if revision_respect_arg is not None:
+        revision_respect_locked_segments = bool(revision_respect_arg)
+    revision_reason_enabled = not (
+        bool(getattr(args, "revision_reason_disabled", False)) or _env_truthy("REVISION_REASON_DISABLED")
+    )
+    revision_undo_enabled = not (
+        bool(getattr(args, "revision_undo_disabled", False)) or _env_truthy("REVISION_UNDO_DISABLED")
+    )
+    revision_threshold_arg = getattr(args, "revision_large_change_threshold", None)
+    revision_threshold_value = (
+        revision_threshold_arg
+        if revision_threshold_arg is not None
+        else os.getenv("REVISION_LARGE_CHANGE_THRESHOLD") or 0.45
+    )
+    revision_large_change_threshold = _clamped_float(
+        revision_threshold_value,
+        minimum=0.0,
+        maximum=1.0,
+    )
+    session_search_enabled = not (
+        bool(getattr(args, "session_search_disabled", False)) or _env_truthy("SESSION_SEARCH_DISABLED")
+    )
+    session_qa_enabled = not (
+        bool(getattr(args, "session_qa_disabled", False)) or _env_truthy("SESSION_QA_DISABLED")
+    )
+    export_markdown_enabled = not (
+        bool(getattr(args, "export_markdown_disabled", False)) or _env_truthy("EXPORT_MARKDOWN_DISABLED")
+    )
+    export_html_enabled = not (
+        bool(getattr(args, "export_html_disabled", False)) or _env_truthy("EXPORT_HTML_DISABLED")
+    )
+    evaluation_manifest_path = Path(
+        getattr(args, "evaluation_manifest_path", None)
+        or os.getenv("EVALUATION_MANIFEST_PATH")
+        or "tests/fixtures/evaluation_manifest.json"
+    ).expanduser()
+    evaluation_output_dir = Path(
+        getattr(args, "evaluation_output_dir", None)
+        or os.getenv("EVALUATION_OUTPUT_DIR")
+        or "eval/reports"
+    ).expanduser()
+    baseline_value = getattr(args, "evaluation_compare_baseline", None) or os.getenv("EVALUATION_COMPARE_BASELINE")
+    evaluation_compare_baseline = Path(baseline_value).expanduser() if baseline_value else None
     input_source_mode = (os.getenv("INPUT_SOURCE_MODE") or "device").strip() or "device"
     audio_calibration_seconds = max(3.0, min(5.0, float(os.getenv("AUDIO_CALIBRATION_SECONDS") or 3.0)))
     audio_quality_warning_enabled = not _env_truthy("AUDIO_QUALITY_WARNING_DISABLED")
     enable_loopback_input = _env_truthy("ENABLE_LOOPBACK_INPUT")
+    voice_crosstalk_confirmation_required = _env_bool("VOICE_CROSSTALK_CONFIRMATION_REQUIRED", True)
+    if bool(getattr(args, "voice_crosstalk_confirmation_disabled", False)) or _env_truthy(
+        "VOICE_CROSSTALK_CONFIRMATION_DISABLED"
+    ):
+        voice_crosstalk_confirmation_required = False
 
     # Priority: CLI args > Environment variables > Default values
     openai_model = (
@@ -240,6 +344,16 @@ def build_config(args) -> AppConfig:
     tts_voice = getattr(args, "voice", None) or os.getenv("TTS_VOICE") or "alloy"
     tts_speed = max(0.25, float(getattr(args, "tts_speed", None) or os.getenv("TTS_SPEED") or 1.0))
     tts_queue_max = max(1, int(getattr(args, "tts_queue_max", None) or os.getenv("TTS_QUEUE_MAX") or 3))
+    tts_delay_buffer_ms = max(
+        0,
+        int(getattr(args, "tts_delay_buffer_ms", None) or os.getenv("TTS_DELAY_BUFFER_MS") or 600),
+    )
+    tts_compaction_enabled = _env_bool("TTS_COMPACTION_ENABLED", True)
+    if bool(getattr(args, "tts_compaction_disabled", False)) or _env_truthy("TTS_COMPACTION_DISABLED"):
+        tts_compaction_enabled = False
+    tts_adaptive_speed_enabled = bool(getattr(args, "tts_adaptive_speed_enabled", False)) or _env_truthy(
+        "TTS_ADAPTIVE_SPEED_ENABLED"
+    )
     tts_speak_revisions = bool(getattr(args, "tts_speak_revisions", False)) or _env_truthy(
         "TTS_SPEAK_REVISIONS"
     )
@@ -329,6 +443,9 @@ def build_config(args) -> AppConfig:
         tts_provider=tts_provider,
         tts_model=tts_model,
         tts_queue_max=tts_queue_max,
+        tts_delay_buffer_ms=tts_delay_buffer_ms,
+        tts_compaction_enabled=tts_compaction_enabled,
+        tts_adaptive_speed_enabled=tts_adaptive_speed_enabled,
         tts_speak_revisions=tts_speak_revisions,
         asr_provider=asr_provider,
         cloud_asr_api_key=cloud_asr_api_key,
@@ -379,11 +496,28 @@ def build_config(args) -> AppConfig:
         incremental_translation_policy=incremental_translation_policy,
         partial_translation_enabled=partial_translation_enabled,
         partial_translation_min_interval_ms=partial_translation_min_interval_ms,
+        streaming_translation_enabled=streaming_translation_enabled,
+        translation_stream_update_interval_ms=translation_stream_update_interval_ms,
+        adaptive_realtime_enabled=adaptive_realtime_enabled,
         stop_join_timeout=stop_join_timeout,
+        enable_segment_versioning=enable_segment_versioning,
+        subtitle_show_stability=subtitle_show_stability,
+        revision_respect_locked_segments=revision_respect_locked_segments,
+        revision_reason_enabled=revision_reason_enabled,
+        revision_undo_enabled=revision_undo_enabled,
+        revision_large_change_threshold=revision_large_change_threshold,
+        session_search_enabled=session_search_enabled,
+        session_qa_enabled=session_qa_enabled,
+        export_markdown_enabled=export_markdown_enabled,
+        export_html_enabled=export_html_enabled,
+        evaluation_manifest_path=evaluation_manifest_path,
+        evaluation_output_dir=evaluation_output_dir,
+        evaluation_compare_baseline=evaluation_compare_baseline,
         input_source_mode=input_source_mode,
         audio_calibration_seconds=audio_calibration_seconds,
         audio_quality_warning_enabled=audio_quality_warning_enabled,
         enable_loopback_input=enable_loopback_input,
+        voice_crosstalk_confirmation_required=voice_crosstalk_confirmation_required,
     )
 
 
@@ -396,39 +530,23 @@ def _env_truthy(name: str) -> bool:
     return value in {"1", "true", "yes", "on"}
 
 
-def normalize_presentation_mode(value: str | None, *, default: str = "subtitle_only") -> str:
-    raw = str(value or "").strip()
-    if not raw:
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or not value.strip():
         return default
-    if "(" in raw and ")" in raw:
-        raw = raw[raw.rfind("(") + 1 : raw.rfind(")")].strip()
-    normalized = raw.replace("-", "_").replace(" ", "_").casefold()
-    aliases = {
-        "subtitle": "subtitle_only",
-        "subtitles": "subtitle_only",
-        "subtitle_only": "subtitle_only",
-        "text": "subtitle_only",
-        "仅字幕": "subtitle_only",
-        "字幕": "subtitle_only",
-        "voice": "voice_only",
-        "voice_only": "voice_only",
-        "audio": "voice_only",
-        "speech": "voice_only",
-        "仅语音": "voice_only",
-        "语音": "voice_only",
-        "subtitle_voice": "subtitle_voice",
-        "subtitles_voice": "subtitle_voice",
-        "subtitle_and_voice": "subtitle_voice",
-        "voice_subtitle": "subtitle_voice",
-        "字幕语音": "subtitle_voice",
-        "字幕+语音": "subtitle_voice",
-    }
-    return aliases.get(normalized, default)
+    return value.strip().casefold() in {"1", "true", "yes", "on"}
+
+
+def _clamped_float(value, *, minimum: float, maximum: float) -> float:
+    return max(minimum, min(maximum, float(value)))
+
+
+def normalize_presentation_mode(value: str | None, *, default: str = "subtitle_only") -> str:
+    return _normalize_presentation_mode(value, default=default).value
 
 
 def presentation_flags(mode: str) -> tuple[bool, bool]:
-    normalized = normalize_presentation_mode(mode)
-    return normalized != "voice_only", normalized in {"voice_only", "subtitle_voice"}
+    return _presentation_flags(mode)
 
 
 def _presentation_mode_from_args(args) -> tuple[str, bool]:

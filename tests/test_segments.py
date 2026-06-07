@@ -115,6 +115,7 @@ class SegmentStoreTests(unittest.TestCase):
                     "source_text": "Docker Compose",
                     "translated_text": "Docker Compose",
                     "changed": True,
+                    "reason": "technical term correction",
                 }
             ]
         )
@@ -133,6 +134,7 @@ class SegmentStoreTests(unittest.TestCase):
         self.assertEqual(snapshot.segments[0].provider, "")
         self.assertEqual(snapshot.segments[0].revision_count, 1)
         self.assertEqual(snapshot.segments[0].revision_history[0].segment_id, first.segment_id)
+        self.assertEqual(snapshot.segments[0].revision_history[0].reason, "technical term correction")
         self.assertNotEqual(snapshot.segments[0].segment_id, partial.segment_id)
 
     def test_partial_updates_increment_version_and_keep_unstable_stability(self) -> None:
@@ -210,6 +212,34 @@ class SegmentStoreTests(unittest.TestCase):
         self.assertEqual(segment.translated_text, "Docker Compose")
         self.assertEqual(segment.latest_revision().revised_translated_text, "Docker Compose")
 
+    def test_undo_latest_revision_restores_previous_text_and_increments_version(self) -> None:
+        store = SegmentStore()
+        segment = store.add("doctor compose", "医生组成")
+        store.apply_revisions(
+            [
+                {
+                    "segment_id": segment.segment_id,
+                    "source_text": "Docker Compose",
+                    "translated_text": "Docker Compose",
+                    "changed": True,
+                    "reason": "technical term correction",
+                }
+            ]
+        )
+        version_after_revision = segment.version
+
+        undone = store.undo_latest_revision(segment.segment_id)
+
+        self.assertIs(undone, segment)
+        self.assertEqual(segment.source_text, "doctor compose")
+        self.assertEqual(segment.translated_text, "医生组成")
+        self.assertEqual(segment.version, version_after_revision + 1)
+        self.assertEqual(segment.source_version, 3)
+        self.assertEqual(segment.translation_version, 3)
+        self.assertEqual(segment.revision_count, 0)
+        self.assertEqual(segment.revision_history, [])
+        self.assertEqual(segment.status, "translated")
+
     def test_finalize_older_segments_marks_them_stable(self) -> None:
         store = SegmentStore()
         first = store.add("first", "第一")
@@ -234,6 +264,7 @@ class SegmentStoreTests(unittest.TestCase):
                     "source_text": "Docker Compose",
                     "translated_text": "Docker Compose",
                     "changed": True,
+                    "reason": "technical term correction",
                 }
             ]
         )
@@ -256,6 +287,28 @@ class SegmentStoreTests(unittest.TestCase):
         self.assertFalse(segment.locked)
         self.assertEqual(segment.version, version_after_lock + 1)
         self.assertEqual(segment.stability, STABILITY_STABILIZING)
+
+    def test_bookmark_note_is_snapshotted_and_can_be_cleared(self) -> None:
+        store = SegmentStore()
+        segment = store.add("important source", "重要译文")
+        initial_version = segment.version
+
+        bookmarked = store.set_bookmark(segment.segment_id, "review later")
+        snapshot = store.snapshot()
+
+        self.assertIs(bookmarked, segment)
+        self.assertTrue(segment.bookmark)
+        self.assertEqual(segment.bookmark_note, "review later")
+        self.assertEqual(segment.version, initial_version + 1)
+        self.assertTrue(snapshot.segments[0].bookmark)
+        self.assertEqual(snapshot.segments[0].bookmark_note, "review later")
+
+        cleared = store.clear_bookmark(segment.segment_id)
+
+        self.assertIs(cleared, segment)
+        self.assertFalse(segment.bookmark)
+        self.assertEqual(segment.bookmark_note, "")
+        self.assertEqual(segment.version, initial_version + 2)
 
     def test_locked_segment_rejects_partial_and_final_updates(self) -> None:
         store = SegmentStore()

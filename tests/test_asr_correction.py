@@ -31,6 +31,7 @@ class ASRCorrectionTests(unittest.TestCase):
         self.assertEqual(len(revisions), 1)
         self.assertEqual(revisions[0]["segment_id"], "seg_000001")
         self.assertEqual(revisions[0]["source_text"], "Docker Compose")
+        self.assertEqual(revisions[0]["reason"], "")
 
     def test_parse_source_revision_payload_rejects_non_json(self) -> None:
         with self.assertRaises(CorrectionParseError):
@@ -41,7 +42,8 @@ class ASRCorrectionTests(unittest.TestCase):
         first = store.add("doctor compose", "医生组成")
         store.add("services", "服务")
         payload = (
-            '[{"segment_id":"%s","source_text":"Docker Compose","changed":true}]'
+            '[{"segment_id":"%s","source_text":"Docker Compose","changed":true,'
+            '"reason":"recognized product name"}]'
         ) % first.segment_id
         engine = ASRCorrectionEngine(FakeASRTranslator(payload), window=2)  # type: ignore[arg-type]
 
@@ -62,6 +64,7 @@ class ASRCorrectionTests(unittest.TestCase):
         self.assertEqual(record.previous_source_text, "doctor compose")
         self.assertEqual(record.revised_source_text, "Docker Compose")
         self.assertEqual(record.previous_translated_text, "医生组成")
+        self.assertEqual(record.reason, "recognized product name")
 
     def test_source_revision_record_can_receive_retranslation(self) -> None:
         store = SegmentStore()

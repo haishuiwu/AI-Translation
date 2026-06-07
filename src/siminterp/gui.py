@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox, filedialog
+from tkinter import ttk, scrolledtext, messagebox, filedialog, simpledialog
 import threading
 import os
 import re
@@ -10,7 +10,7 @@ from typing import Callable, Optional
 from openai import OpenAI
 from dotenv import load_dotenv
 
-from .config import AppConfig, PRESENTATION_MODES, normalize_presentation_mode, presentation_flags
+from .config import AppConfig, PRESENTATION_MODES, normalize_presentation_mode
 from .audio.devices import (
     AudioDevice,
     assess_crosstalk_risk,
@@ -18,6 +18,7 @@ from .audio.devices import (
     classify_output_target,
     enumerate_devices,
     output_target_label,
+    should_prompt_for_crosstalk,
     source_type_label,
 )
 from .audio.loopback import LOOPBACK_DEVICE_INDEX, LOOPBACK_SOURCE_NAME, detect_loopback_availability
@@ -45,7 +46,8 @@ from .languages import (
 )
 from .metrics import CompetitionMetricsState
 from .openai_models import TTS_MODELS, TRANSLATION_MODELS
-from .revision_diff import build_inline_diff, changed_text
+from .presentation import PresentationCoordinator
+from .revision_diff import REVISION_MAJOR, build_inline_diff, changed_text, strongest_revision_impact
 from .scenario_presets import (
     SCENARIO_PRESET_LABELS,
     normalize_scenario_preset,
@@ -119,27 +121,34 @@ class GuiLogger(RichLogger):
         version = max(1, int(kwargs.get("version", 1)))
         stability = str(kwargs.get("stability", "") or "")
         locked = bool(kwargs.get("locked", False))
+        preview = bool(kwargs.get("preview", False))
         if translated is None and args:
             translated = args[0]
         translated = str(translated or "")
-        super().log_text(f"Translated: {translated}")
+        if not preview:
+            super().log_text(f"Translated: {translated}")
         action = "update" if status in {"partial", "final", "revised"} and segment_id else "append"
         if self.subtitle_enabled_getter():
             self._emit_subtitle_callback(action, segment_id, source_text, translated, status, version, stability, locked)
-            if status == "partial":
+            if preview:
+                self.status_callback("流式字幕更新中")
+            elif status == "partial":
                 self.status_callback("临时字幕已更新")
             elif status == "final":
                 self.status_callback("最终字幕已更新")
             else:
                 self.status_callback("中文字幕已更新")
         else:
-            if status == "partial":
+            if preview:
+                self.status_callback("流式译文已生成，仅语音模式不显示字幕")
+            elif status == "partial":
                 self.status_callback("临时译文已生成，仅语音模式不显示字幕")
             elif status == "final":
                 self.status_callback("稳定译文已生成，等待语音播报")
             else:
                 self.status_callback("译文已更新，等待语音播报")
-        self._append_text(self.log_widget, f"译文: {translated}\n")
+        if not preview:
+            self._append_text(self.log_widget, f"译文: {translated}\n")
 
     def log_revision(
         self,
@@ -154,6 +163,7 @@ class GuiLogger(RichLogger):
         revision_type: str = "translation",
         previous_source_text: str = "",
         previous_translated_text: str = "",
+        reason: str = "",
         revised_at: str = "",
     ) -> None:
         super().log_text(f"Revised: {translated_text}")
@@ -176,6 +186,7 @@ class GuiLogger(RichLogger):
                 "revised_source_text": source_text,
                 "previous_translated_text": previous_translated_text,
                 "revised_translated_text": translated_text,
+                "reason": reason,
                 "revised_at": revised_at,
                 "locked": "true" if locked else "",
             }
@@ -328,6 +339,8 @@ class SimInterpGUI:
         )
         self.revision_summary_var = tk.StringVar(value="修正 0（原0/译0） · 术语 0")
         self.recap_status_var = tk.StringVar(value="复盘：等待会话")
+        self.qa_status_var = tk.StringVar(value="问答：等待会话")
+        self.session_question_var = tk.StringVar(value="")
         self.revision_records: list[dict[str, str]] = []
         self.terminology_hit_records: list[dict[str, object]] = []
         self.terminology_hit_total = 0
@@ -340,12 +353,14 @@ class SimInterpGUI:
         self._subtitle_render_signature: tuple[tuple[str, str], ...] | None = None
         self.session_snapshot: SessionSnapshot | None = None
         self._is_generating_recap = False
+        self._is_answering_session_question = False
         self.subtitle_window = SubtitleWindow(
             root=self.root,
             buffer=self.subtitle_buffer,
             font_size=self.config.subtitle_font_size,
             always_on_top=self.config.subtitle_always_on_top,
             show_source=self.config.subtitle_bilingual,
+            show_stability=bool(getattr(self.config, "subtitle_show_stability", True)),
         )
         
         self.input_devices, self.output_devices = enumerate_devices()
@@ -621,11 +636,17 @@ class SimInterpGUI:
         flat_button(subtitle_header, "解锁", self.unlock_latest_subtitle, fg="#92400e", active="#fef3c7").grid(
             row=0, column=5, sticky="e", padx=(4, 0)
         )
-        flat_button(subtitle_header, "复制", self.copy_subtitles, active="#dbeafe").grid(
+        flat_button(subtitle_header, "书签", self.bookmark_latest_subtitle, fg="#7c2d12", active="#ffedd5").grid(
             row=0, column=6, sticky="e", padx=(4, 0)
         )
-        flat_button(subtitle_header, "加入术语", self.add_current_subtitle_term, fg="#0f766e", active="#ccfbf1").grid(
+        flat_button(subtitle_header, "取消书签", self.clear_latest_bookmark, fg="#7c2d12", active="#ffedd5").grid(
             row=0, column=7, sticky="e", padx=(4, 0)
+        )
+        flat_button(subtitle_header, "复制", self.copy_subtitles, active="#dbeafe").grid(
+            row=0, column=8, sticky="e", padx=(4, 0)
+        )
+        flat_button(subtitle_header, "加入术语", self.add_current_subtitle_term, fg="#0f766e", active="#ccfbf1").grid(
+            row=0, column=9, sticky="e", padx=(4, 0)
         )
         self.subtitle_area = scrolledtext.ScrolledText(
             subtitle_card,
@@ -642,13 +663,14 @@ class SimInterpGUI:
         self.subtitle_area.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 16))
         self.subtitle_area.tag_configure("placeholder", foreground="#94a3b8")
         self.subtitle_area.tag_configure("subtitle_source", foreground="#9fb3c8", font=("", max(7, self.config.subtitle_font_size - 2)))
-        self.subtitle_area.tag_configure("subtitle_partial", foreground="#7dd3fc")
-        self.subtitle_area.tag_configure("subtitle_unstable", foreground="#7dd3fc")
+        self.subtitle_area.tag_configure("subtitle_partial", foreground="#94a3b8")
+        self.subtitle_area.tag_configure("subtitle_unstable", foreground="#94a3b8")
         self.subtitle_area.tag_configure("subtitle_final", foreground="#f8fafc")
         self.subtitle_area.tag_configure("subtitle_translated", foreground="#f8fafc")
         self.subtitle_area.tag_configure("subtitle_stable", foreground="#dcfce7")
         self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#7c2d12")
         self.subtitle_area.tag_configure("subtitle_locked", foreground="#fef3c7", background="#713f12")
+        self.subtitle_area.tag_configure("subtitle_bookmark", foreground="#fed7aa", background="#7c2d12")
         self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
         self.subtitle_area.bind("<MouseWheel>", self._on_subtitle_mousewheel, add="+")
         self.subtitle_area.bind("<Button-4>", self._on_subtitle_mousewheel, add="+")
@@ -726,6 +748,7 @@ class SimInterpGUI:
         self.revision_area.tag_configure("revision_after", foreground="#14532d")
         self.revision_area.tag_configure("revision_diff_before", foreground="#991b1b", background="#fed7aa")
         self.revision_area.tag_configure("revision_diff_after", foreground="#14532d", background="#bbf7d0")
+        self.revision_area.tag_configure("revision_major", foreground="#7c2d12", background="#ffedd5", font=("", 10, "bold"))
         self.revision_area.tag_configure("terminology_hit", foreground="#0f766e", font=("", 10, "bold"))
         self.revision_area.insert(tk.END, "自动修正记录将显示在这里...", "placeholder")
 
@@ -830,6 +853,7 @@ class SimInterpGUI:
         subtitle_tools.grid(row=6, column=0, sticky="ew", padx=16, pady=(0, 16))
         subtitle_tools.grid_columnconfigure(0, weight=1)
         subtitle_tools.grid_columnconfigure(1, weight=1)
+        subtitle_tools.grid_columnconfigure(2, weight=1)
         self.subtitle_window_btn = tk.Button(
             subtitle_tools,
             text="字幕窗",
@@ -844,6 +868,20 @@ class SimInterpGUI:
             font=("", 9, "bold"),
         )
         self.subtitle_window_btn.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+        self.undo_revision_btn = tk.Button(
+            subtitle_tools,
+            text="撤销修正",
+            command=self.undo_latest_revision,
+            bg="#f0fdf4",
+            fg="#166534",
+            activebackground="#dcfce7",
+            relief="solid",
+            bd=1,
+            padx=10,
+            pady=7,
+            font=("", 9, "bold"),
+        )
+        self.undo_revision_btn.grid(row=0, column=1, sticky="ew", padx=5)
         self.clear_subtitles_btn = tk.Button(
             subtitle_tools,
             text="清空字幕",
@@ -857,7 +895,7 @@ class SimInterpGUI:
             pady=7,
             font=("", 9, "bold"),
         )
-        self.clear_subtitles_btn.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+        self.clear_subtitles_btn.grid(row=0, column=2, sticky="ew", padx=(5, 0))
         bind_showcase_scroll(showcase_body)
 
         command_bar = tk.Frame(surface, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#dbe3ef", height=58)
@@ -976,7 +1014,7 @@ class SimInterpGUI:
         surface = tk.Frame(self.recap_tab, bg="#f4f7fb")
         surface.pack(fill="both", expand=True, padx=20, pady=18)
         surface.grid_columnconfigure(0, weight=1)
-        surface.grid_rowconfigure(1, weight=1)
+        surface.grid_rowconfigure(2, weight=1)
 
         toolbar = tk.Frame(surface, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#cbded6")
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 14))
@@ -1046,8 +1084,86 @@ class SimInterpGUI:
             anchor="e",
         ).grid(row=0, column=4, padx=(10, 16), pady=14, sticky="e")
 
+        qa_card = tk.Frame(surface, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#cbded6")
+        qa_card.grid(row=1, column=0, sticky="ew", pady=(0, 14))
+        qa_card.grid_columnconfigure(1, weight=1)
+
+        tk.Label(
+            qa_card,
+            text="会话问答",
+            bg="#fbfcf8",
+            fg="#0f172a",
+            font=("", 10, "bold"),
+        ).grid(row=0, column=0, padx=(16, 10), pady=(14, 8), sticky="w")
+
+        self.session_question_entry = tk.Entry(
+            qa_card,
+            textvariable=self.session_question_var,
+            relief="solid",
+            bd=1,
+            bg="#ffffff",
+            fg="#111827",
+            insertbackground="#111827",
+            font=("", 10),
+        )
+        self.session_question_entry.grid(row=0, column=1, padx=(0, 8), pady=(14, 8), sticky="ew")
+        self.session_question_entry.bind("<Return>", lambda _event: self.ask_session_question())
+
+        self.qa_ask_btn = tk.Button(
+            qa_card,
+            text="提问",
+            command=self.ask_session_question,
+            bg="#0f766e",
+            fg="#ffffff",
+            activebackground="#0d9488",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=14,
+            pady=7,
+            font=("", 9, "bold"),
+        )
+        self.qa_ask_btn.grid(row=0, column=2, padx=(0, 8), pady=(14, 8), sticky="w")
+
+        tk.Button(
+            qa_card,
+            text="清空问答",
+            command=self.clear_session_qa,
+            bg="#f8fafc",
+            fg="#334155",
+            activebackground="#f1f5f9",
+            relief="solid",
+            bd=1,
+            padx=12,
+            pady=7,
+        ).grid(row=0, column=3, padx=(0, 12), pady=(14, 8), sticky="w")
+
+        tk.Label(
+            qa_card,
+            textvariable=self.qa_status_var,
+            bg="#fbfcf8",
+            fg="#475569",
+            font=("", 9),
+        ).grid(row=1, column=0, padx=(16, 10), pady=(0, 14), sticky="nw")
+
+        self.qa_area = scrolledtext.ScrolledText(
+            qa_card,
+            wrap="word",
+            relief="flat",
+            borderwidth=0,
+            height=5,
+            font=("", 10),
+            bg="#f8fbf7",
+            fg="#1f2937",
+            insertbackground="#1f2937",
+            padx=14,
+            pady=10,
+        )
+        self.qa_area.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(0, 16), pady=(0, 14))
+        self.qa_area.tag_configure("placeholder", foreground="#94a3b8")
+        self.qa_area.insert(tk.END, "问答结果将显示在这里...", "placeholder")
+
         recap_card = tk.Frame(surface, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#cbded6")
-        recap_card.grid(row=1, column=0, sticky="nsew")
+        recap_card.grid(row=2, column=0, sticky="nsew")
         recap_card.grid_columnconfigure(0, weight=1)
         recap_card.grid_rowconfigure(0, weight=1)
 
@@ -1414,6 +1530,10 @@ class SimInterpGUI:
         self.tts_queue_max_entry = entry(subtitle_card, self.tts_queue_max_var)
         add_field(subtitle_card, subtitle_row, "播报队列", self.tts_queue_max_entry)
 
+        self.tts_delay_buffer_ms_var = tk.StringVar(value=str(getattr(self.config, "tts_delay_buffer_ms", 600)))
+        self.tts_delay_buffer_ms_entry = entry(subtitle_card, self.tts_delay_buffer_ms_var)
+        add_field(subtitle_card, subtitle_row, "播报缓冲(ms)", self.tts_delay_buffer_ms_entry)
+
         voice_card, voice_row = create_card("语音设置", "#0f766e")
         voice_card.grid(row=3, column=0, columnspan=2, sticky="new", padx=0, pady=(0, 16))
 
@@ -1436,6 +1556,24 @@ class SimInterpGUI:
         self.tts_speak_revisions_var = tk.BooleanVar(value=getattr(self.config, "tts_speak_revisions", False))
         self.tts_speak_revisions_check = check(voice_card, "播报修正版", self.tts_speak_revisions_var)
         add_check(voice_card, voice_row, self.tts_speak_revisions_check)
+
+        self.tts_compaction_var = tk.BooleanVar(value=getattr(self.config, "tts_compaction_enabled", True))
+        self.tts_compaction_check = check(voice_card, "压缩积压队列", self.tts_compaction_var)
+        add_check(voice_card, voice_row, self.tts_compaction_check)
+
+        self.tts_adaptive_speed_var = tk.BooleanVar(value=getattr(self.config, "tts_adaptive_speed_enabled", False))
+        self.tts_adaptive_speed_check = check(voice_card, "积压时加速", self.tts_adaptive_speed_var)
+        add_check(voice_card, voice_row, self.tts_adaptive_speed_check)
+
+        self.voice_crosstalk_confirmation_var = tk.BooleanVar(
+            value=getattr(self.config, "voice_crosstalk_confirmation_required", True)
+        )
+        self.voice_crosstalk_confirmation_check = check(
+            voice_card,
+            "高风险需确认",
+            self.voice_crosstalk_confirmation_var,
+        )
+        add_check(voice_card, voice_row, self.voice_crosstalk_confirmation_check)
 
         self.output_device_var = tk.StringVar(value=self._output_device_selection_label(self.config.output_device_index))
         self.output_device_combo = combo(
@@ -2812,7 +2950,10 @@ class SimInterpGUI:
 
     def _apply_presentation_mode(self) -> None:
         mode = self._current_presentation_mode_code()
-        enable_subtitle, enable_tts = presentation_flags(mode)
+        coordinator = self._presentation_coordinator(mode)
+        decision = coordinator.decision_for()
+        enable_subtitle = decision.show_subtitle
+        enable_tts = decision.create_tts_worker
         self.config.presentation_mode = mode
         self.config.enable_subtitle = enable_subtitle
         self.config.enable_tts = enable_tts
@@ -2824,6 +2965,15 @@ class SimInterpGUI:
 
     def _on_presentation_mode_selected(self, _event=None) -> None:
         self._apply_presentation_mode()
+
+    def _presentation_coordinator(self, mode: str | None = None) -> PresentationCoordinator:
+        return PresentationCoordinator.from_mode(
+            mode or self._current_presentation_mode_code(),
+            tts_speak_revisions=getattr(self.config, "tts_speak_revisions", False),
+        )
+
+    def _should_show_subtitles(self) -> bool:
+        return self._presentation_coordinator().should_show_subtitle()
 
     def _subtitle_language_text(self) -> str:
         return f"输入：{language_label(getattr(self.config, 'input_language', 'en'))}"
@@ -3332,6 +3482,7 @@ class SimInterpGUI:
         self.subtitle_area.tag_configure("subtitle_stable", foreground="#dcfce7")
         self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#7c2d12")
         self.subtitle_area.tag_configure("subtitle_locked", foreground="#fef3c7", background="#713f12")
+        self.subtitle_area.tag_configure("subtitle_bookmark", foreground="#fed7aa", background="#7c2d12")
 
     def _subtitle_is_near_bottom(self) -> bool:
         if not hasattr(self, "subtitle_area"):
@@ -3465,6 +3616,12 @@ class SimInterpGUI:
         self.tts_voice_var.set(self.config.tts_voice)
         self.tts_speed_var.set(str(self.config.tts_speed))
         self.tts_queue_max_var.set(str(self.config.tts_queue_max))
+        self.tts_delay_buffer_ms_var.set(str(getattr(self.config, "tts_delay_buffer_ms", 600)))
+        self.tts_compaction_var.set(getattr(self.config, "tts_compaction_enabled", True))
+        self.tts_adaptive_speed_var.set(getattr(self.config, "tts_adaptive_speed_enabled", False))
+        self.voice_crosstalk_confirmation_var.set(
+            getattr(self.config, "voice_crosstalk_confirmation_required", True)
+        )
         self.cloud_asr_model_var.set(self.config.dashscope_asr_model or "qwen3-asr-flash-realtime")
         self.cloud_asr_base_url_var.set(
             self.config.dashscope_asr_base_url or "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
@@ -3477,15 +3634,7 @@ class SimInterpGUI:
         self.voice_demo_state_var.set("语音演示：待命" if voice else "语音演示：关闭")
         self._refresh_language_display()
 
-    def _validate_voice_demo_start(self) -> bool:
-        if not self.output_devices:
-            messagebox.showerror("错误", "未检测到可用输出设备，无法启动语音演示。")
-            self._set_status("语音演示需要可用输出设备")
-            return False
-        if self.config.tts_provider not in TTS_PROVIDER_OPTIONS:
-            messagebox.showerror("错误", f"不支持的 TTS Provider：{self.config.tts_provider}")
-            self._set_status("语音演示 TTS Provider 不可用")
-            return False
+    def _current_crosstalk_context(self):
         input_device = self._selected_input_device()
         input_source = input_device.source_type if input_device is not None else "unknown"
         output_target = self._current_output_target_type()
@@ -3494,7 +3643,16 @@ class SimInterpGUI:
             output_target_type=output_target,
             presentation_mode=self._current_presentation_mode_code(),
         )
+        return risk, input_source, output_target
+
+    def _confirm_voice_crosstalk_before_start(self) -> bool:
+        risk, input_source, output_target = self._current_crosstalk_context()
         if risk.level == "none":
+            return True
+        confirmation_required = bool(getattr(self.config, "voice_crosstalk_confirmation_required", True))
+        if not should_prompt_for_crosstalk(risk, confirmation_required=confirmation_required):
+            if risk.level != "low":
+                self._set_status(f"防串音：{risk.message}")
             return True
         input_label = source_type_label(input_source)
         output_label = output_target_label(output_target)
@@ -3504,14 +3662,22 @@ class SimInterpGUI:
             f"输出：{output_label}\n\n"
             f"{risk.recommendation}"
         )
-        if risk.requires_confirmation:
-            confirmed = messagebox.askyesno("防串音确认", f"{prompt}\n\n确认继续语音演示吗？")
-            if not confirmed:
-                self._set_status("已取消语音演示：未确认串音风险")
-                self.voice_demo_state_var.set("语音演示：已取消")
-                return False
-        else:
-            messagebox.showinfo("防串音提示", prompt)
+        confirmed = messagebox.askyesno("防串音确认", f"{prompt}\n\n确认继续语音播报吗？")
+        if not confirmed:
+            self._set_status("已取消启动：未确认串音风险")
+            self.voice_demo_state_var.set("语音演示：已取消")
+            return False
+        return True
+
+    def _validate_voice_demo_start(self) -> bool:
+        if not self.output_devices:
+            messagebox.showerror("错误", "未检测到可用输出设备，无法启动语音演示。")
+            self._set_status("语音演示需要可用输出设备")
+            return False
+        if self.config.tts_provider not in TTS_PROVIDER_OPTIONS:
+            messagebox.showerror("错误", f"不支持的 TTS Provider：{self.config.tts_provider}")
+            self._set_status("语音演示 TTS Provider 不可用")
+            return False
         return True
 
     def start_demo_listening(self) -> None:
@@ -3737,6 +3903,9 @@ class SimInterpGUI:
         self._apply_subtitle_text_style(font_size)
         self.subtitle_window.set_font_size(font_size)
         self.subtitle_window.set_show_source(self.config.subtitle_bilingual)
+        set_show_stability = getattr(self.subtitle_window, "set_show_stability", None)
+        if callable(set_show_stability):
+            set_show_stability(bool(getattr(self.config, "subtitle_show_stability", True)))
         self.subtitle_window.set_always_on_top(self.config.subtitle_always_on_top)
         self._render_subtitles()
         return True
@@ -3744,9 +3913,10 @@ class SimInterpGUI:
     def _apply_tts_options(self) -> bool:
         try:
             queue_max = max(1, int(self.tts_queue_max_var.get()))
+            delay_buffer_ms = max(0, int(self.tts_delay_buffer_ms_var.get()))
             speed = max(0.25, min(4.0, float(self.tts_speed_var.get())))
         except ValueError:
-            self.log_area.insert(tk.END, "错误：播报队列上限或语速格式无效。\n")
+            self.log_area.insert(tk.END, "错误：播报队列上限、缓冲时间或语速格式无效。\n")
             self.log_area.see(tk.END)
             return False
         provider = self.tts_provider_var.get().strip() or "openai"
@@ -3760,7 +3930,11 @@ class SimInterpGUI:
         self.config.tts_speed = speed
         self.config.output_device_index = self._current_output_device_index()
         self.config.tts_queue_max = queue_max
+        self.config.tts_delay_buffer_ms = delay_buffer_ms
+        self.config.tts_compaction_enabled = bool(self.tts_compaction_var.get())
+        self.config.tts_adaptive_speed_enabled = bool(self.tts_adaptive_speed_var.get())
         self.config.tts_speak_revisions = bool(self.tts_speak_revisions_var.get())
+        self.config.voice_crosstalk_confirmation_required = bool(self.voice_crosstalk_confirmation_var.get())
         self._apply_presentation_mode()
         return True
 
@@ -3795,6 +3969,8 @@ class SimInterpGUI:
             version=segment.version,
             stability=segment.stability,
             locked=segment.locked,
+            bookmark=segment.bookmark,
+            bookmark_note=segment.bookmark_note,
         )
         self._subtitle_render_signature = None
         self._render_subtitles()
@@ -3804,6 +3980,56 @@ class SimInterpGUI:
 
     def unlock_latest_subtitle(self) -> None:
         self._set_latest_subtitle_lock_state(False)
+
+    def bookmark_latest_subtitle(self) -> None:
+        self._set_latest_subtitle_bookmark()
+
+    def clear_latest_bookmark(self) -> None:
+        self._clear_latest_subtitle_bookmark()
+
+    def undo_latest_revision(self) -> None:
+        if not bool(getattr(self.config, "revision_undo_enabled", True)):
+            self._set_status("撤销修正已在配置中关闭")
+            return
+        if self.pipeline is None:
+            self._set_status("当前没有运行中的会话，无法撤销修正")
+            return
+        segment_id = self._latest_revision_segment_id()
+        if not segment_id:
+            self._set_status("没有可撤销的修正")
+            return
+        segment = self._segment_by_id(segment_id)
+        if segment is None:
+            self._set_status("没有找到对应字幕片段")
+            return
+        previous_source = segment.source_text
+        previous_translation = segment.translated_text
+        undone = self.pipeline.segment_store.undo_latest_revision(segment_id)
+        if undone is None:
+            self._set_status("没有可撤销的修正")
+            return
+        self._sync_subtitle_from_segment(undone)
+        self._record_revision_undo_notice(
+            undone,
+            previous_source_text=previous_source,
+            previous_translated_text=previous_translation,
+        )
+        self._set_status(f"已撤销最近修正：{undone.segment_id}")
+
+    def _latest_revision_segment_id(self) -> str:
+        for record in reversed(getattr(self, "revision_records", [])):
+            revision_type = record.get("revision_type", "")
+            if revision_type in {"lock", "unlock", "bookmark", "unbookmark", "undo"}:
+                continue
+            segment_id = record.get("segment_id", "")
+            if segment_id:
+                return segment_id
+        if self.pipeline is None:
+            return ""
+        for segment in reversed(self.pipeline.segment_store.entries()):
+            if segment.revision_history:
+                return segment.segment_id
+        return ""
 
     def _set_latest_subtitle_lock_state(self, locked: bool) -> None:
         if self.pipeline is None:
@@ -3824,6 +4050,82 @@ class SimInterpGUI:
         self._sync_subtitle_from_segment(segment)
         self._record_subtitle_lock_notice(segment, locked)
         self._set_status(f"已{'锁定' if locked else '解锁'}当前字幕：{segment.segment_id}")
+
+    def _set_latest_subtitle_bookmark(self) -> None:
+        if self.pipeline is None:
+            self._set_status("当前没有运行中的会话，无法添加书签")
+            return
+        entry = self._bookmark_target_entry()
+        if entry is None:
+            self._set_status("没有可添加书签的字幕")
+            return
+        note = simpledialog.askstring("添加书签", "备注（可选）：", parent=self.root)
+        if note is None:
+            return
+        segment = self.pipeline.segment_store.set_bookmark(entry.segment_id, note)
+        if segment is None:
+            self._set_status("没有找到对应字幕片段")
+            return
+        self._sync_subtitle_from_segment(segment)
+        self._record_subtitle_bookmark_notice(segment, bookmarked=True)
+        self._set_status(f"已添加书签：{segment.segment_id}")
+
+    def _clear_latest_subtitle_bookmark(self) -> None:
+        if self.pipeline is None:
+            self._set_status("当前没有运行中的会话，无法取消书签")
+            return
+        entry = self._bookmark_target_entry()
+        if entry is None:
+            self._set_status("没有可取消书签的字幕")
+            return
+        segment = self.pipeline.segment_store.clear_bookmark(entry.segment_id)
+        if segment is None:
+            self._set_status("没有找到对应字幕片段")
+            return
+        self._sync_subtitle_from_segment(segment)
+        self._record_subtitle_bookmark_notice(segment, bookmarked=False)
+        self._set_status(f"已取消书签：{segment.segment_id}")
+
+    def _bookmark_target_entry(self):
+        selected = self._selected_subtitle_entry()
+        if selected is not None:
+            return selected
+        return self._latest_subtitle_entry()
+
+    def _selected_subtitle_entry(self):
+        if not hasattr(self, "subtitle_area"):
+            return None
+        selected_text = self._selected_text(self.subtitle_area)
+        cleaned = self._clean_subtitle_selection(selected_text)
+        if not cleaned:
+            return None
+        for entry in reversed(self.subtitle_buffer.entries()):
+            if self._subtitle_entry_matches_selection(entry, cleaned):
+                return entry
+        return None
+
+    @staticmethod
+    def _clean_subtitle_selection(text: str) -> str:
+        cleaned = str(text or "")
+        for marker in ("[书签]", "[已锁定]", "[已修正]", "[临时]"):
+            cleaned = cleaned.replace(marker, "")
+        return " ".join(cleaned.split()).strip()
+
+    @staticmethod
+    def _subtitle_entry_matches_selection(entry, selected_text: str) -> bool:
+        selected = selected_text.casefold()
+        if not selected:
+            return False
+        candidates = (
+            entry.source_text,
+            entry.translated_text,
+            entry.bookmark_note,
+        )
+        for candidate in candidates:
+            normalized = " ".join(str(candidate or "").split()).strip().casefold()
+            if normalized and (normalized in selected or selected in normalized):
+                return True
+        return False
 
     def _record_subtitle_lock_notice(self, segment, locked: bool) -> None:
         if not hasattr(self, "revision_records"):
@@ -3847,8 +4149,59 @@ class SimInterpGUI:
         if hasattr(self, "revision_area"):
             self._render_revisions()
 
+    def _record_subtitle_bookmark_notice(self, segment, *, bookmarked: bool) -> None:
+        if not hasattr(self, "revision_records"):
+            return
+        self.revision_records.append(
+            {
+                "segment_id": segment.segment_id,
+                "revision_type": "bookmark" if bookmarked else "unbookmark",
+                "previous_source_text": segment.source_text,
+                "revised_source_text": segment.source_text,
+                "previous_translated_text": segment.translated_text,
+                "revised_translated_text": segment.translated_text,
+                "reason": segment.bookmark_note if bookmarked else "",
+                "revised_at": "刚刚",
+                "locked": "true" if segment.locked else "",
+            }
+        )
+        self.revision_records = self.revision_records[-50:]
+        if hasattr(self, "revision_summary_var"):
+            self._update_showcase_summary()
+        if hasattr(self, "revision_area"):
+            self._render_revisions()
+
+    def _record_revision_undo_notice(
+        self,
+        segment,
+        *,
+        previous_source_text: str,
+        previous_translated_text: str,
+    ) -> None:
+        if not hasattr(self, "revision_records"):
+            return
+        self.revision_records.append(
+            {
+                "segment_id": segment.segment_id,
+                "revision_type": "undo",
+                "previous_source_text": previous_source_text,
+                "revised_source_text": segment.source_text,
+                "previous_translated_text": previous_translated_text,
+                "revised_translated_text": segment.translated_text,
+                "reason": "撤销最近一次修正",
+                "revised_at": "刚刚",
+                "locked": "true" if segment.locked else "",
+            }
+        )
+        self.revision_records = self.revision_records[-50:]
+        if hasattr(self, "revision_summary_var"):
+            self._update_showcase_summary()
+        if hasattr(self, "revision_area"):
+            self._render_revisions()
+
     def open_subtitle_window(self):
-        if self._current_presentation_mode_code() == "voice_only":
+        coordinator = PresentationCoordinator.from_mode(self._current_presentation_mode_code())
+        if not coordinator.should_open_subtitle_window():
             self._set_status("仅语音模式不打开字幕窗")
             return
         if not self._apply_subtitle_options():
@@ -3981,6 +4334,71 @@ class SimInterpGUI:
         self.root.clipboard_clear()
         self.root.clipboard_append(content)
 
+    def clear_session_qa(self):
+        if hasattr(self, "session_question_var"):
+            self.session_question_var.set("")
+        if hasattr(self, "qa_area"):
+            self.qa_area.delete("1.0", tk.END)
+            self.qa_area.insert(tk.END, "问答结果将显示在这里...", "placeholder")
+        if hasattr(self, "qa_status_var"):
+            self.qa_status_var.set("问答：等待会话")
+
+    def ask_session_question(self):
+        if not bool(getattr(getattr(self, "config", None), "session_qa_enabled", True)):
+            messagebox.showinfo("提示", "会话问答已在配置中关闭。")
+            return
+        if self._is_answering_session_question:
+            return
+        question = self.session_question_var.get().strip()
+        if not question:
+            messagebox.showinfo("提示", "请输入问题。")
+            return
+        snapshot = self._current_session_snapshot()
+        if snapshot is None or snapshot.is_empty:
+            messagebox.showinfo("提示", "当前没有可问答的会话记录。")
+            return
+        self.session_snapshot = snapshot
+        self._is_answering_session_question = True
+        self.qa_ask_btn.config(state=tk.DISABLED, text="回答中")
+        self.qa_status_var.set("问答：正在回答")
+        self.qa_area.delete("1.0", tk.END)
+        self.qa_area.insert(tk.END, "正在基于当前会话回答...\n")
+        threading.Thread(target=self._answer_session_question_worker, args=(snapshot, question), daemon=True).start()
+
+    def _answer_session_question_worker(self, snapshot: SessionSnapshot, question: str) -> None:
+        try:
+            translator = self._current_translator()
+            if translator is None:
+                raise RuntimeError("翻译模型未启用，无法进行会话问答。")
+            answer = translator.answer_session_question(
+                snapshot,
+                question,
+                target_language=self.config.translation_language,
+                topic=self.config.topic,
+            ).strip()
+        except Exception as error:
+            error_message = str(error)
+            self.root.after(0, lambda: self._finish_session_qa_error(error_message))
+            return
+        self.root.after(0, lambda: self._finish_session_qa_success(answer))
+
+    def _finish_session_qa_success(self, answer: str) -> None:
+        self._is_answering_session_question = False
+        self.qa_ask_btn.config(state=tk.NORMAL, text="提问")
+        self.qa_area.delete("1.0", tk.END)
+        self.qa_area.insert(tk.END, answer or "当前会话中没有明确提到。")
+        self.qa_area.see(tk.END)
+        self.qa_status_var.set("问答：已回答")
+        self._set_status("会话问答已生成")
+
+    def _finish_session_qa_error(self, error: str) -> None:
+        self._is_answering_session_question = False
+        self.qa_ask_btn.config(state=tk.NORMAL, text="提问")
+        self.qa_area.delete("1.0", tk.END)
+        self.qa_area.insert(tk.END, f"问答失败：{error}")
+        self.qa_status_var.set("问答：失败")
+        self._set_status(f"问答失败：{error}")
+
     def export_session_records(self):
         snapshot = self._current_session_snapshot()
         if snapshot is None or snapshot.is_empty:
@@ -3990,7 +4408,12 @@ class SimInterpGUI:
         if not directory:
             return
         try:
-            result = export_session(snapshot, Path(directory))
+            result = export_session(
+                snapshot,
+                Path(directory),
+                include_markdown=bool(getattr(self.config, "export_markdown_enabled", True)),
+                include_html=bool(getattr(self.config, "export_html_enabled", True)),
+            )
         except Exception as error:
             messagebox.showerror("错误", f"导出失败：{error}")
             self.recap_status_var.set("复盘：导出失败")
@@ -4105,7 +4528,9 @@ class SimInterpGUI:
     def _update_showcase_summary(self) -> None:
         revision_records = getattr(self, "revision_records", [])
         actual_revisions = [
-            record for record in revision_records if record.get("revision_type") not in {"lock", "unlock"}
+            record
+            for record in revision_records
+            if record.get("revision_type") not in {"lock", "unlock", "bookmark", "unbookmark", "undo"}
         ]
         source_revisions = sum(1 for record in actual_revisions if record.get("revision_type") == "source")
         translation_revisions = sum(
@@ -4118,6 +4543,9 @@ class SimInterpGUI:
             locked_count = sum(1 for entry in self.subtitle_buffer.entries() if entry.locked)
             if locked_count:
                 summary += f" · 锁定 {locked_count}"
+            bookmark_count = sum(1 for entry in self.subtitle_buffer.entries() if getattr(entry, "bookmark", False))
+            if bookmark_count:
+                summary += f" · 书签 {bookmark_count}"
         if recent_terms:
             if len(recent_terms) > 36:
                 recent_terms = recent_terms[:35].rstrip() + "..."
@@ -4129,6 +4557,8 @@ class SimInterpGUI:
         if not self.revision_records:
             self.revision_area.insert(tk.END, "自动修正记录将显示在这里...", "placeholder")
             return
+        config = getattr(self, "config", None)
+        show_revision_reason = bool(getattr(config, "revision_reason_enabled", True))
         for index, record in enumerate(self.revision_records[-20:]):
             if index:
                 self.revision_area.insert(tk.END, "\n")
@@ -4137,30 +4567,54 @@ class SimInterpGUI:
                 title = "字幕锁定"
             elif revision_type == "unlock":
                 title = "解除锁定"
+            elif revision_type == "bookmark":
+                title = "添加书签"
+            elif revision_type == "unbookmark":
+                title = "取消书签"
+            elif revision_type == "undo":
+                title = "撤销修正"
             elif revision_type == "source":
                 title = "原文修正"
             else:
                 title = "译文修正"
             revised_at = record.get("revised_at") or "刚刚"
             segment_id = record.get("segment_id", "")
-            self.revision_area.insert(
-                tk.END,
-                f"{revised_at} · {title} · {segment_id}\n",
-                "revision_title",
-            )
             previous_source = record.get("previous_source_text", "")
             revised_source = record.get("revised_source_text", "")
             previous_translation = record.get("previous_translated_text", "")
             revised_translation = record.get("revised_translated_text", "")
-            if revision_type in {"lock", "unlock"}:
+            reason = record.get("reason", "")
+            header_tag = "revision_title"
+            if revision_type not in {"lock", "unlock", "bookmark", "unbookmark", "undo"}:
+                impact = strongest_revision_impact(
+                    (previous_source, revised_source),
+                    (previous_translation, revised_translation),
+                    major_ratio_threshold=float(getattr(config, "revision_large_change_threshold", 0.45)),
+                )
+                impact_label = "大幅" if impact.level == REVISION_MAJOR else "轻微"
+                title = f"{impact_label}{title}"
+                if impact.level == REVISION_MAJOR:
+                    header_tag = "revision_major"
+            self.revision_area.insert(
+                tk.END,
+                f"{revised_at} · {title} · {segment_id}\n",
+                header_tag,
+            )
+            if revision_type in {"lock", "unlock", "bookmark", "unbookmark"}:
                 if revision_type == "lock":
                     self.revision_area.insert(tk.END, "已锁定，跳过自动修正。\n", "revision_after")
-                else:
+                elif revision_type == "unlock":
                     self.revision_area.insert(tk.END, "已解除锁定，可继续自动修正。\n", "revision_after")
+                elif revision_type == "bookmark":
+                    self.revision_area.insert(tk.END, "已标记为重要片段。\n", "revision_after")
+                else:
+                    self.revision_area.insert(tk.END, "已取消重要片段标记。\n", "revision_after")
                 if revised_source:
                     self.revision_area.insert(tk.END, f"原文：{revised_source}\n", "revision_before")
                 if revised_translation:
                     self.revision_area.insert(tk.END, f"译文：{revised_translation}\n", "revision_after")
+                if reason:
+                    self.revision_area.insert(tk.END, f"备注：{reason}\n", "revision_after")
                 continue
             if previous_source and previous_source != revised_source:
                 source_diff = build_inline_diff(previous_source, revised_source)
@@ -4180,6 +4634,8 @@ class SimInterpGUI:
                     "revision_after",
                     "revision_diff_after",
                 )
+            if reason and show_revision_reason:
+                self.revision_area.insert(tk.END, f"原因：{reason}\n", "revision_after")
             hit_terms = self._terms_for_segment(segment_id)
             if hit_terms:
                 self.revision_area.insert(tk.END, f"术语命中：{'、'.join(hit_terms)}\n", "terminology_hit")
@@ -4231,7 +4687,7 @@ class SimInterpGUI:
         *,
         session_version: int | None = None,
     ) -> None:
-        if not getattr(self.config, "enable_subtitle", True):
+        if not self._should_show_subtitles():
             return
         if session_version is not None and session_version != self._subtitle_session_version:
             return
@@ -4267,7 +4723,10 @@ class SimInterpGUI:
             return
         previous_yview = self.subtitle_area.yview()
         should_follow_latest = self._subtitle_follow_latest or self._subtitle_is_near_bottom()
-        lines = self.subtitle_buffer.render_lines(show_source=self.config.subtitle_bilingual)
+        lines = self.subtitle_buffer.render_lines(
+            show_source=self.config.subtitle_bilingual,
+            show_stability=bool(getattr(self.config, "subtitle_show_stability", True)),
+        )
         signature = self._build_subtitle_render_signature(lines)
         self._update_subtitle_session_count()
         if signature == self._subtitle_render_signature:
@@ -4342,6 +4801,8 @@ class SimInterpGUI:
             return
         if not self._apply_subtitle_options():
             return
+        if not self._confirm_voice_crosstalk_before_start():
+            return
         if not self._confirm_calibration_before_start():
             return
 
@@ -4401,7 +4862,11 @@ class SimInterpGUI:
         self.output_device_combo.config(state=tk.DISABLED)
         self.tts_test_btn.config(state=tk.DISABLED)
         self.tts_queue_max_entry.config(state=tk.DISABLED)
+        self.tts_delay_buffer_ms_entry.config(state=tk.DISABLED)
         self.tts_speak_revisions_check.config(state=tk.DISABLED)
+        self.tts_compaction_check.config(state=tk.DISABLED)
+        self.tts_adaptive_speed_check.config(state=tk.DISABLED)
+        self.voice_crosstalk_confirmation_check.config(state=tk.DISABLED)
         self._set_tts_controls_running(self.config.enable_tts)
         
         # Clear the current recording view before starting a new session.
@@ -4410,6 +4875,7 @@ class SimInterpGUI:
         self._render_revisions()
         self.session_snapshot = None
         self.clear_recap()
+        self.clear_session_qa()
         self._reset_metrics_display()
         self.log_area.delete('1.0', tk.END)
         self.log_area.insert(tk.END, "正在初始化... 请稍候。\n")
@@ -4459,7 +4925,7 @@ class SimInterpGUI:
                 self._set_status,
                 self._on_audio_metrics,
                 self._on_pipeline_metrics,
-                subtitle_enabled_getter=lambda: self.config.enable_subtitle,
+                subtitle_enabled_getter=self._should_show_subtitles,
             )
             logger.log_text("开始初始化...")
             
@@ -4635,7 +5101,11 @@ class SimInterpGUI:
         self.output_device_combo.config(state="readonly")
         self.tts_test_btn.config(state=tk.NORMAL, text="试听语音")
         self.tts_queue_max_entry.config(state=tk.NORMAL)
+        self.tts_delay_buffer_ms_entry.config(state=tk.NORMAL)
         self.tts_speak_revisions_check.config(state=tk.NORMAL)
+        self.tts_compaction_check.config(state=tk.NORMAL)
+        self.tts_adaptive_speed_check.config(state=tk.NORMAL)
+        self.voice_crosstalk_confirmation_check.config(state=tk.NORMAL)
         self._set_tts_controls_disabled()
 
 def run_gui(config: AppConfig):

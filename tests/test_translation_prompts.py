@@ -1,11 +1,32 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
 from src.siminterp.dictionary import TranslationTerminology
 from src.siminterp.events import STATUS_FINAL, STATUS_PARTIAL
 from src.siminterp.segments import SegmentStore
 from src.siminterp.translation.openai_translator import OpenAITranslator
+
+
+class FakeChatCompletions:
+    def __init__(self) -> None:
+        self.last_kwargs = {}
+
+    def create(self, **kwargs):
+        self.last_kwargs = kwargs
+        return iter(
+            [
+                {"choices": [{"delta": {"content": "你"}}]},
+                {"choices": [{"delta": {"content": "好"}}]},
+            ]
+        )
+
+
+class FakeStreamingClient:
+    def __init__(self) -> None:
+        self.completions = FakeChatCompletions()
+        self.chat = SimpleNamespace(completions=self.completions)
 
 
 class TranslationPromptTests(unittest.TestCase):
@@ -86,6 +107,28 @@ class TranslationPromptTests(unittest.TestCase):
         self.assertIn("Target Language: Chinese", prompt)
         self.assertIn("infer it from the sentence", prompt)
 
+    def test_translate_stream_uses_chat_completion_stream(self) -> None:
+        client = FakeStreamingClient()
+        translator = OpenAITranslator(
+            client=client,  # type: ignore[arg-type]
+            model="qwen-plus",
+        )
+
+        translated = "".join(
+            translator.translate_stream(
+                "hello",
+                "zh",
+                [],
+                "",
+                "en",
+                translation_status=STATUS_PARTIAL,
+            )
+        )
+
+        self.assertEqual(translated, "你好")
+        self.assertTrue(client.completions.last_kwargs["stream"])
+        self.assertEqual(client.completions.last_kwargs["model"], "qwen-plus")
+
     def test_system_prompt_reflects_scenario_style(self) -> None:
         translator = OpenAITranslator(
             client=object(),  # type: ignore[arg-type]
@@ -120,6 +163,29 @@ class TranslationPromptTests(unittest.TestCase):
         self.assertIn("Source Language: English", prompt)
         self.assertIn("Expected Terminology", prompt)
         self.assertIn("Preserve: Docker Compose", prompt)
+        self.assertIn("reason", prompt)
+        self.assertIn("recognition correction", prompt)
+
+    def test_translation_revision_prompt_requests_revision_reason(self) -> None:
+        translator = OpenAITranslator(
+            client=object(),  # type: ignore[arg-type]
+            model="qwen-plus",
+        )
+        segment = type(
+            "Segment",
+            (),
+            {
+                "segment_id": "seg_000001",
+                "source_text": "Kubernetes",
+                "translated_text": "库伯内特斯",
+                "status": "translated",
+            },
+        )()
+
+        prompt = translator._build_revision_prompt([segment], "zh", [], "technical talk", "en")
+
+        self.assertIn("segment_id, source_text, translated_text, changed, reason", prompt)
+        self.assertIn("briefly explain the correction", prompt)
 
     def test_session_recap_prompt_requests_v14_recap_sections(self) -> None:
         translator = OpenAITranslator(

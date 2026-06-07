@@ -12,6 +12,7 @@ from ..input_sources import (
     classify_input_source,
     normalize_source_type,
 )
+from ..presentation import normalize_presentation_mode
 
 
 @dataclass(slots=True)
@@ -37,7 +38,11 @@ HEADPHONE_OUTPUT_TOKENS = (
     "headset",
     "earphone",
     "earbuds",
+    "bluetooth",
+    "airpods",
+    "buds",
     "耳机",
+    "耳麦",
     "头戴式",
 )
 SPEAKER_OUTPUT_TOKENS = (
@@ -71,7 +76,7 @@ def assess_crosstalk_risk(
     output_target_type: str,
     presentation_mode: str,
 ) -> CrosstalkRisk:
-    mode = (presentation_mode or "subtitle_only").strip()
+    mode = normalize_presentation_mode(presentation_mode, default="subtitle_only").value
     if mode == "subtitle_only":
         return CrosstalkRisk(
             level="none",
@@ -80,6 +85,7 @@ def assess_crosstalk_risk(
             recommendation="无需防串音确认。",
         )
     input_source_type = normalize_source_type(input_source_type)
+    output_target_type = (output_target_type or "unknown").strip().lower()
     if input_source_type == "microphone" and output_target_type == "speaker":
         return CrosstalkRisk(
             level="high",
@@ -89,10 +95,17 @@ def assess_crosstalk_risk(
         )
     if input_source_type in {"system", "virtual", "loopback"} and output_target_type == "speaker":
         return CrosstalkRisk(
-            level="medium",
+            level="low",
             requires_confirmation=False,
             message="当前输入更像系统/虚拟/回放音频，扬声器输出通常不会直接回灌到输入链路。",
             recommendation="仍建议控制扬声器音量，避免现场回声影响演示。",
+        )
+    if input_source_type == "unknown" and output_target_type == "speaker":
+        return CrosstalkRisk(
+            level="medium",
+            requires_confirmation=False,
+            message="无法确定输入源类型，若它实际是麦克风，语音播报可能被再次采集。",
+            recommendation="建议确认输入设备类型，或改用耳机、系统音频、虚拟声卡输入。",
         )
     return CrosstalkRisk(
         level="low",
@@ -100,6 +113,10 @@ def assess_crosstalk_risk(
         message="当前输入/输出组合串音风险较低。",
         recommendation="语音演示可以继续，现场建议优先使用耳机或独立输出设备。",
     )
+
+
+def should_prompt_for_crosstalk(risk: CrosstalkRisk, *, confirmation_required: bool = True) -> bool:
+    return bool(confirmation_required and risk.requires_confirmation and risk.level == "high")
 
 
 def source_type_label(source_type: str) -> str:

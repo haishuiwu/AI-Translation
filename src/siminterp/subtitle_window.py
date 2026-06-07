@@ -16,12 +16,14 @@ class SubtitleWindow:
         font_size: int = 20,
         always_on_top: bool = True,
         show_source: bool = False,
+        show_stability: bool = True,
     ) -> None:
         self.root = root
         self.buffer = buffer
         self.font_size = font_size
         self.always_on_top = always_on_top
         self.show_source = show_source
+        self.show_stability = show_stability
         self.window: tk.Toplevel | None = None
         self.text: tk.Text | None = None
 
@@ -85,6 +87,10 @@ class SubtitleWindow:
         self.show_source = enabled
         self.update()
 
+    def set_show_stability(self, enabled: bool) -> None:
+        self.show_stability = enabled
+        self.update()
+
     def set_font_size(self, font_size: int) -> None:
         self.font_size = font_size
         if self.text is not None:
@@ -94,7 +100,10 @@ class SubtitleWindow:
     def update(self) -> None:
         if self.text is None:
             return
-        lines = self.buffer.render_recent_lines(show_source=self.show_source)
+        lines = self.buffer.render_recent_lines(
+            show_source=self.show_source,
+            show_stability=self.show_stability,
+        )
         self.text.configure(state=tk.NORMAL)
         self.text.delete("1.0", tk.END)
         for index, line in enumerate(lines):

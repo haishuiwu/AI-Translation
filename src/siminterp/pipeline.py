@@ -8,7 +8,7 @@ import inspect
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Deque, Dict, Optional, Sequence, Union
+from typing import Callable, Deque, Dict, Optional, Sequence, Union
 
 import speech_recognition as sr
 
@@ -21,8 +21,11 @@ from .config import AppConfig
 from .dictionary import TranslationTerminology, detect_terminology_hits
 from .events import STABILITY_STABILIZING, STABILITY_UNSTABLE, STATUS_FINAL, STATUS_PARTIAL
 from .logging_utils import RichLogger
+from .presentation import PresentationCoordinator
+from .segment_consolidator import SegmentConsolidator
 from .segments import Segment, SegmentStore
 from .stability import ASRProviderError, ProviderHealth, friendly_error_message
+from .revision_coordinator import REVISION_SOURCE, REVISION_TRANSLATION, RevisionCoordinator, RevisionDecision
 from .transcription.engines import Transcriber, create_transcriber
 from .transcription.providers import ASREvent, StreamingCallbacks
 from .translation.incremental import (
@@ -104,9 +107,10 @@ class InterpretationPipeline:
         self.translation_queue: Optional["queue.Queue[Optional[Union[str, TranscriptItem]]]"] = (
             queue.Queue() if translator is not None and config.enable_translation else None
         )
+        self.presentation = PresentationCoordinator.from_config(config)
         self.tts_queue: Optional["queue.Queue[Optional[TTSWorkItem]]"] = (
             queue.Queue(maxsize=max(1, int(getattr(config, "tts_queue_max", 3))))
-            if tts_engine is not None and config.enable_tts
+            if tts_engine is not None and self.presentation.should_create_tts_worker()
             else None
         )
         self.previous_chunks: Deque[str] = deque(maxlen=config.chunk_history)
@@ -122,6 +126,11 @@ class InterpretationPipeline:
         self._partial_translation_dropped_count = 0
         self._last_provider_partial_asr_at = 0.0
         self.segment_store = SegmentStore()
+        self.segment_consolidator = SegmentConsolidator(
+            self.segment_store,
+            versioning_enabled=getattr(config, "enable_segment_versioning", True),
+            respect_locked_segments=getattr(config, "revision_respect_locked_segments", True),
+        )
         self.correction_engine: Optional[CorrectionEngine] = (
             CorrectionEngine(translator, window=config.correction_window)
             if translator is not None and config.correction_enabled
@@ -134,6 +143,15 @@ class InterpretationPipeline:
                 max_revisions=getattr(config, "asr_correction_max_revisions", 2),
             )
             if translator is not None and bool(getattr(config, "asr_correction_enabled", True))
+            else None
+        )
+        self.revision_coordinator: RevisionCoordinator | None = (
+            RevisionCoordinator(
+                source_engine=self.asr_correction_engine,
+                translation_engine=self.correction_engine,
+                fallback_window=getattr(config, "correction_window", 3),
+            )
+            if self.asr_correction_engine is not None or self.correction_engine is not None
             else None
         )
         self.threads: list[threading.Thread] = []
@@ -150,6 +168,7 @@ class InterpretationPipeline:
         self._provider_health: dict[str, ProviderHealth] = {}
         self._seen_terminology_hits: set[tuple[str, str]] = set()
         self._tts_history: set[tuple[str, str]] = set()
+        self._tts_latest_by_segment: dict[str, tuple[str, float]] = {}
         self._tts_started_segments: set[str] = set()
         self._tts_lock = threading.RLock()
         self._tts_current_item: Optional[TTSWorkItem] = None
@@ -500,7 +519,7 @@ class InterpretationPipeline:
     def _ensure_active_partial_id(self) -> str:
         with self._partial_lock:
             if not self._active_partial_id:
-                self._active_partial_id = self.segment_store.add_partial().segment_id
+                self._active_partial_id = self.segment_consolidator.begin_partial().segment_id
             return self._active_partial_id
 
     def _take_active_partial_id(self) -> str:
@@ -521,21 +540,13 @@ class InterpretationPipeline:
         return self._use_provider_streaming_asr() or self._is_current_partial(segment_id)
 
     def _current_segment_version(self, segment_id: str) -> int:
-        segment_id = str(segment_id or "").strip()
-        if not segment_id:
-            return 1
-        for segment in self.segment_store.entries():
-            if segment.segment_id == segment_id:
-                return max(1, int(getattr(segment, "version", 1)))
-        return 1
+        return self.segment_consolidator.current_version(segment_id)
 
     def _next_segment_version(self, segment_id: str) -> int:
-        return self._current_segment_version(segment_id) + 1 if segment_id else 1
+        return self.segment_consolidator.next_version(segment_id)
 
     def _is_stale_transcript_item(self, item: TranscriptItem) -> bool:
-        if not item.segment_id:
-            return False
-        return max(1, int(item.version)) < self._current_segment_version(item.segment_id)
+        return self.segment_consolidator.is_stale(item.segment_id, item.version)
 
     def _log_stale_event(self, item: TranscriptItem, stage: str) -> None:
         self._log_queue_status(
@@ -615,7 +626,7 @@ class InterpretationPipeline:
         segment_id = self._streaming_segment_ids.get(external_id)
         if segment_id:
             return segment_id
-        segment_id = self.segment_store.add_partial().segment_id
+        segment_id = self.segment_consolidator.begin_partial().segment_id
         self._streaming_segment_ids[external_id] = segment_id
         return segment_id
 
@@ -954,6 +965,23 @@ class InterpretationPipeline:
                         if isinstance(item, TranscriptItem) and self._is_stale_transcript_item(item):
                             self._log_stale_event(item, "translation")
                             continue
+                stream_segment_id = item.segment_id if isinstance(item, TranscriptItem) else ""
+                can_stream_translation = bool(
+                    self._streaming_translation_enabled()
+                    and callable(getattr(self.translator, "translate_stream", None))
+                )
+                if can_stream_translation and (
+                    not stream_segment_id or self.segment_consolidator.find(stream_segment_id) is None
+                ):
+                    stream_segment_id = self.segment_consolidator.begin_partial().segment_id
+                    if isinstance(item, TranscriptItem):
+                        item.segment_id = stream_segment_id
+                stream_update = self._translation_stream_preview_callback(
+                    segment_id=stream_segment_id,
+                    source_text=text,
+                    status=status,
+                    version=item.version if isinstance(item, TranscriptItem) else 1,
+                )
                 translation_started_at = time.monotonic()
                 translated = self._translate_text(
                     sentence=text,
@@ -963,6 +991,7 @@ class InterpretationPipeline:
                     source_language=getattr(self.config, "input_language", "en"),
                     translation_status=status,
                     merge_candidates=merge_candidates,
+                    on_stream_update=stream_update,
                 )
                 self._emit_provider_health(
                     ProviderHealth(name="translation", status="running", message="翻译接口正常。")
@@ -977,7 +1006,17 @@ class InterpretationPipeline:
                     if not self._accepts_partial(item.segment_id):
                         continue
                     metadata = self._segment_metadata(item) if isinstance(item, TranscriptItem) else {}
-                    segment = self.segment_store.upsert_partial(item.segment_id, text, translated, **metadata)
+                    result = self.segment_consolidator.consolidate_translation(
+                        segment_id=item.segment_id,
+                        source_text=text,
+                        translated_text=translated,
+                        status=STATUS_PARTIAL,
+                        **metadata,
+                    )
+                    if not result.accepted or result.segment is None:
+                        self._log_pipeline_metrics(PipelineMetrics(stage="stale_event_dropped", message=result.reason))
+                        continue
+                    segment = result.segment
                     self._log_translation(segment, status="partial")
                     self._log_pipeline_metrics(
                         PipelineMetrics(
@@ -990,12 +1029,19 @@ class InterpretationPipeline:
                     )
                     continue
 
-                segment_id = item.segment_id if isinstance(item, TranscriptItem) else ""
+                segment_id = item.segment_id if isinstance(item, TranscriptItem) else stream_segment_id
                 metadata = self._segment_metadata(item) if isinstance(item, TranscriptItem) else {}
-                if segment_id:
-                    segment = self.segment_store.finalize(segment_id, text, translated, **metadata)
-                else:
-                    segment = self.segment_store.add(text, translated, **metadata)
+                result = self.segment_consolidator.consolidate_translation(
+                    segment_id=segment_id,
+                    source_text=text,
+                    translated_text=translated,
+                    status=STATUS_FINAL,
+                    **metadata,
+                )
+                if not result.accepted or result.segment is None:
+                    self._log_pipeline_metrics(PipelineMetrics(stage="stale_event_dropped", message=result.reason))
+                    continue
+                segment = result.segment
                 self._log_translation(segment, status="final")
                 total_ms = None
                 asr_ms = None
@@ -1012,8 +1058,7 @@ class InterpretationPipeline:
                 )
                 revision_count_before = segment.revision_count
                 self._sync_previous_chunks()
-                self._correct_recent_sources()
-                self._correct_recent_segments()
+                self._correct_recent_revisions()
                 if segment.revision_count == revision_count_before:
                     self._enqueue_stable_tts(segment, "final")
             except Exception as error:  # pragma: no cover - runtime safety
@@ -1064,9 +1109,94 @@ class InterpretationPipeline:
         source_language: str = "",
         translation_status: str = STATUS_FINAL,
         merge_candidates: Sequence[str] = (),
+        on_stream_update: Optional[Callable[[str], None]] = None,
     ) -> str:
         assert self.translator is not None
-        kwargs = {
+        if on_stream_update is not None and self._streaming_translation_enabled():
+            streamed = self._translate_text_stream(
+                sentence=sentence,
+                target_language=target_language,
+                previous_chunks=previous_chunks,
+                topic=topic,
+                source_language=source_language,
+                translation_status=translation_status,
+                merge_candidates=merge_candidates,
+                on_stream_update=on_stream_update,
+            )
+            if streamed and streamed.strip():
+                return streamed
+
+        method = self.translator.translate
+        kwargs = self._translation_call_kwargs(
+            method,
+            sentence=sentence,
+            target_language=target_language,
+            previous_chunks=previous_chunks,
+            topic=topic,
+            source_language=source_language,
+            translation_status=translation_status,
+            merge_candidates=merge_candidates,
+        )
+        return method(**kwargs)
+
+    def _translate_text_stream(
+        self,
+        *,
+        sentence: str,
+        target_language: str,
+        previous_chunks: Sequence[str],
+        topic: str,
+        source_language: str = "",
+        translation_status: str = STATUS_FINAL,
+        merge_candidates: Sequence[str] = (),
+        on_stream_update: Callable[[str], None],
+    ) -> Optional[str]:
+        assert self.translator is not None
+        method = getattr(self.translator, "translate_stream", None)
+        if not callable(method):
+            return None
+        kwargs = self._translation_call_kwargs(
+            method,
+            sentence=sentence,
+            target_language=target_language,
+            previous_chunks=previous_chunks,
+            topic=topic,
+            source_language=source_language,
+            translation_status=translation_status,
+            merge_candidates=merge_candidates,
+        )
+        chunks: list[str] = []
+        try:
+            stream = method(**kwargs)
+            if isinstance(stream, str):
+                on_stream_update(stream)
+                return stream.strip()
+            for chunk in stream:
+                if self._stopping.is_set() or self._paused.is_set():
+                    break
+                text = str(chunk or "")
+                if not text:
+                    continue
+                chunks.append(text)
+                on_stream_update("".join(chunks))
+        except Exception as error:
+            self._log_queue_status(f"Streaming translation failed; falling back to non-streaming translation: {error}")
+            return None
+        return "".join(chunks).strip()
+
+    def _translation_call_kwargs(
+        self,
+        method,
+        *,
+        sentence: str,
+        target_language: str,
+        previous_chunks: Sequence[str],
+        topic: str,
+        source_language: str = "",
+        translation_status: str = STATUS_FINAL,
+        merge_candidates: Sequence[str] = (),
+    ) -> dict[str, object]:
+        kwargs: dict[str, object] = {
             "sentence": sentence,
             "target_language": target_language,
             "previous_chunks": previous_chunks,
@@ -1078,7 +1208,7 @@ class InterpretationPipeline:
             "merge_candidates": merge_candidates,
         }
         try:
-            signature = inspect.signature(self.translator.translate)
+            signature = inspect.signature(method)
         except (TypeError, ValueError):
             kwargs.update(optional_kwargs)
         else:
@@ -1090,7 +1220,92 @@ class InterpretationPipeline:
             for key, value in optional_kwargs.items():
                 if accepts_extra_kwargs or key in parameters:
                     kwargs[key] = value
-        return self.translator.translate(**kwargs)
+        return kwargs
+
+    def _streaming_translation_enabled(self) -> bool:
+        return bool(getattr(self.config, "streaming_translation_enabled", True))
+
+    def _translation_stream_preview_callback(
+        self,
+        *,
+        segment_id: str,
+        source_text: str,
+        status: str,
+        version: int,
+    ) -> Optional[Callable[[str], None]]:
+        if not self._streaming_translation_enabled() or not segment_id:
+            return None
+        update_interval = max(
+            0,
+            int(getattr(self.config, "translation_stream_update_interval_ms", 80) or 0),
+        ) / 1000.0
+        last_text = ""
+        last_at = 0.0
+
+        def _update(translated_text: str) -> None:
+            nonlocal last_text, last_at
+            text = str(translated_text or "").strip()
+            if not text or text == last_text:
+                return
+            now = time.monotonic()
+            first_update = not last_text
+            grew_enough = len(text) - len(last_text) >= 4
+            if not first_update and update_interval and now - last_at < update_interval and not grew_enough:
+                return
+            last_text = text
+            last_at = now
+            self._log_translation_preview(
+                segment_id=segment_id,
+                source_text=source_text,
+                translated_text=text,
+                status=STATUS_PARTIAL if status in {STATUS_PARTIAL, STATUS_FINAL} else status,
+                version=version,
+            )
+
+        return _update
+
+    def _log_translation_preview(
+        self,
+        *,
+        segment_id: str,
+        source_text: str,
+        translated_text: str,
+        status: str,
+        version: int,
+    ) -> None:
+        log_translation = getattr(self.logger, "log_translation", None)
+        if not callable(log_translation):
+            return
+        base_kwargs = {
+            "segment_id": segment_id,
+            "source_text": source_text,
+            "translated_text": translated_text,
+            "status": status,
+            "version": version,
+            "stability": STABILITY_UNSTABLE,
+            "locked": False,
+            "preview": True,
+        }
+        variants = [
+            base_kwargs,
+            {key: value for key, value in base_kwargs.items() if key != "preview"},
+            {
+                key: value
+                for key, value in base_kwargs.items()
+                if key not in {"preview", "stability", "locked"}
+            },
+            {
+                key: value
+                for key, value in base_kwargs.items()
+                if key not in {"preview", "stability", "locked", "version"}
+            },
+        ]
+        for kwargs in variants:
+            try:
+                log_translation(**kwargs)
+                return
+            except TypeError:
+                continue
 
     def _adaptive_partial_translation_interval_ms(self, base_interval_ms: int | None = None) -> int:
         if base_interval_ms is None:
@@ -1111,6 +1326,8 @@ class InterpretationPipeline:
         return 1.0
 
     def _accept_adaptive_partial_asr_event(self, received_at: float = 0.0) -> bool:
+        if not bool(getattr(self.config, "adaptive_realtime_enabled", True)):
+            return True
         if self._adaptive_strategy == ADAPTIVE_NORMAL:
             return True
         now = float(received_at or time.monotonic())
@@ -1124,6 +1341,10 @@ class InterpretationPipeline:
         return True
 
     def _observe_adaptive_metrics(self, metrics: PipelineMetrics) -> None:
+        if not bool(getattr(self.config, "adaptive_realtime_enabled", True)):
+            self._adaptive_strategy = ADAPTIVE_NORMAL
+            self._adaptive_recovering_ticks = 0
+            return
         if metrics.stage == "translation_partial_dropped":
             dropped = max(1, int(metrics.partial_dropped_count or 0))
             self._partial_translation_dropped_count += dropped
@@ -1250,11 +1471,12 @@ class InterpretationPipeline:
                 revision_kwargs = {}
                 if latest_revision is not None:
                     revision_kwargs = {
-                        "revision_type": latest_revision.revision_type,
-                        "previous_source_text": latest_revision.previous_source_text,
-                        "previous_translated_text": latest_revision.previous_translated_text,
-                        "revised_at": latest_revision.created_at.isoformat(timespec="seconds"),
-                    }
+                    "revision_type": latest_revision.revision_type,
+                    "previous_source_text": latest_revision.previous_source_text,
+                    "previous_translated_text": latest_revision.previous_translated_text,
+                    "reason": latest_revision.reason,
+                    "revised_at": latest_revision.created_at.isoformat(timespec="seconds"),
+                }
                 log_revision(
                     segment_id=segment.segment_id,
                     source_text=segment.source_text,
@@ -1283,7 +1505,7 @@ class InterpretationPipeline:
         self._enqueue_stable_tts(segment, "revised")
 
     def _enqueue_stable_tts(self, segment: Segment, status: str) -> None:
-        if self.tts_queue is None or status == "partial":
+        if self.tts_queue is None or not self.presentation.should_enqueue_tts(status, segment_started=False):
             return
         text = segment.translated_text.strip()
         if not text:
@@ -1297,15 +1519,25 @@ class InterpretationPipeline:
         )
         if not self._accept_tts_work_item(item):
             return
+        previous_latest = self._reserve_tts_work_item(item)
         if item.status == "revised" and item.segment_id:
             self._drain_tts_queue(segment_id=item.segment_id, count_dropped=True)
         try:
             self.tts_queue.put_nowait(item)
         except queue.Full:
+            if not self._tts_compaction_enabled():
+                self._forget_tts_work_item(item, previous_latest)
+                self._emit_provider_health(
+                    ProviderHealth(name="tts", status="backlog", message="语音播报队列已满，已跳过新增译文。")
+                )
+                self._increment_tts_dropped(1)
+                self._log_pipeline_metrics(PipelineMetrics(stage="tts_dropped"))
+                return
             self._drop_oldest_tts_task()
             try:
                 self.tts_queue.put_nowait(item)
             except queue.Full:
+                self._forget_tts_work_item(item, previous_latest)
                 self._emit_provider_health(
                     ProviderHealth(name="tts", status="backlog", message="语音播报队列已满，已跳过过旧译文。")
                 )
@@ -1316,20 +1548,49 @@ class InterpretationPipeline:
         self._log_pipeline_metrics(PipelineMetrics(stage="tts_queued"))
 
     def _accept_tts_work_item(self, item: TTSWorkItem) -> bool:
+        segment_started = item.segment_id in self._tts_started_segments
+        if not self.presentation.should_enqueue_tts(item.status, segment_started=segment_started):
+            if item.status == "revised":
+                self._log_pipeline_metrics(PipelineMetrics(stage="tts_revision_skipped"))
+            return False
         key = self._tts_key(item)
         with self._tts_lock:
             if key in self._tts_history:
                 self._log_pipeline_metrics(PipelineMetrics(stage="tts_deduped"))
                 return False
-            if item.status == "revised" and item.segment_id in self._tts_started_segments:
-                if not bool(getattr(self.config, "tts_speak_revisions", False)):
-                    self._log_pipeline_metrics(PipelineMetrics(stage="tts_revision_skipped"))
-                    return False
-            self._tts_history.add(key)
             return True
 
     def _tts_key(self, item: TTSWorkItem) -> tuple[str, str]:
         return item.segment_id.strip(), item.text.strip()
+
+    def _reserve_tts_work_item(self, item: TTSWorkItem) -> tuple[str, float] | None:
+        key = self._tts_key(item)
+        with self._tts_lock:
+            previous_latest = self._tts_latest_by_segment.get(item.segment_id) if item.segment_id else None
+            self._tts_history.add(key)
+            if item.segment_id:
+                self._tts_latest_by_segment[item.segment_id] = (key[1], item.created_at)
+            return previous_latest
+
+    def _forget_tts_work_item(self, item: TTSWorkItem, previous_latest: tuple[str, float] | None = None) -> None:
+        key = self._tts_key(item)
+        with self._tts_lock:
+            self._tts_history.discard(key)
+            if self._tts_latest_by_segment.get(item.segment_id) == (key[1], item.created_at):
+                if previous_latest is None:
+                    self._tts_latest_by_segment.pop(item.segment_id, None)
+                else:
+                    self._tts_latest_by_segment[item.segment_id] = previous_latest
+
+    def _is_superseded_tts_work_item(self, item: TTSWorkItem) -> bool:
+        if not item.segment_id:
+            return False
+        key = self._tts_key(item)
+        with self._tts_lock:
+            return self._tts_latest_by_segment.get(item.segment_id) != (key[1], item.created_at)
+
+    def _tts_compaction_enabled(self) -> bool:
+        return bool(getattr(self.config, "tts_compaction_enabled", True))
 
     def _drop_oldest_tts_task(self) -> None:
         if self.tts_queue is None:
@@ -1374,6 +1635,46 @@ class InterpretationPipeline:
         with self._tts_lock:
             self._tts_dropped_count += max(0, int(count))
 
+    def _tts_delay_buffer_ms(self) -> int:
+        return max(0, int(getattr(self.config, "tts_delay_buffer_ms", 0) or 0))
+
+    def _wait_for_tts_delay_buffer(self, item: TTSWorkItem) -> bool:
+        delay_ms = self._tts_delay_buffer_ms()
+        if delay_ms <= 0:
+            return True
+        deadline = item.created_at + (delay_ms / 1000.0)
+        if time.monotonic() < deadline:
+            self._emit_provider_health(
+                ProviderHealth(name="tts", status="buffering", message="正在等待译文稳定缓冲。")
+            )
+            self._log_pipeline_metrics(PipelineMetrics(stage="tts_buffering"))
+        while True:
+            if self._stopping.is_set() or self._paused.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            self._stopping.wait(min(0.05, remaining))
+
+    def _adapt_tts_speed_for_backlog(self) -> float | None:
+        if not bool(getattr(self.config, "tts_adaptive_speed_enabled", False)):
+            return None
+        if self.tts_queue is None or self.tts_engine is None or not hasattr(self.tts_engine, "speed"):
+            return None
+        backlog = self.tts_queue.qsize()
+        if backlog <= 0:
+            return None
+        try:
+            original_speed = float(getattr(self.tts_engine, "speed"))
+        except (TypeError, ValueError):
+            return None
+        adjusted_speed = min(1.5, max(original_speed, original_speed + min(0.4, backlog * 0.1)))
+        if adjusted_speed <= original_speed:
+            return None
+        setattr(self.tts_engine, "speed", adjusted_speed)
+        self._log_pipeline_metrics(PipelineMetrics(stage="tts_speed_adapted"))
+        return original_speed
+
     def _signal_tts_shutdown(self) -> None:
         if self.tts_queue is None:
             return
@@ -1413,65 +1714,95 @@ class InterpretationPipeline:
                 hits=hits,
             )
 
-    def _correct_recent_segments(self) -> None:
-        if self.correction_engine is None:
+    def _correct_recent_revisions(self) -> None:
+        if self.revision_coordinator is None:
             self.segment_store.finalize_older_than_recent(self.config.correction_window)
             return
-        try:
-            changed = self.correction_engine.correct_recent(
-                self.segment_store,
-                target_language=self.config.translation_language,
-                previous_chunks=self.previous_chunks,
-                topic=self.config.topic,
-                source_language=getattr(self.config, "input_language", "en"),
-            )
-        except Exception as error:  # pragma: no cover - external model resilience
-            self.logger.log_panel(f"修正跳过：{friendly_error_message(error)}", "CORRECTION", "yellow")
+        result = self.revision_coordinator.correct_recent(
+            self.segment_store,
+            target_language=self.config.translation_language,
+            previous_chunks=self.previous_chunks,
+            topic=self.config.topic,
+            source_language=getattr(self.config, "input_language", "en"),
+            on_source_revision=self._retranslate_source_revision,
+            after_source_revisions=self._sync_previous_chunks,
+        )
+        self._handle_revision_decisions(result.decisions)
+        if result.changed_segments:
+            self._sync_previous_chunks()
+
+    def _correct_recent_segments(self) -> None:
+        if self.revision_coordinator is None:
+            self.segment_store.finalize_older_than_recent(self.config.correction_window)
             return
-        for segment in changed:
-            self._log_revision(segment)
-        if changed:
+        decision = self.revision_coordinator._correct_translations(
+            self.segment_store,
+            target_language=self.config.translation_language,
+            previous_chunks=self.previous_chunks,
+            topic=self.config.topic,
+            source_language=getattr(self.config, "input_language", "en"),
+        )
+        self._handle_revision_decisions((decision,))
+        if decision.changed_segments:
             self._sync_previous_chunks()
 
     def _correct_recent_sources(self) -> None:
-        if self.asr_correction_engine is None or self.translator is None:
+        if self.revision_coordinator is None or self.translator is None:
             return
-        try:
-            changed = self.asr_correction_engine.correct_recent_sources(
-                self.segment_store,
-                previous_chunks=self.previous_chunks,
-                topic=self.config.topic,
-                source_language=getattr(self.config, "input_language", "en"),
-            )
-        except Exception as error:  # pragma: no cover - external model resilience
-            self.logger.log_panel(f"识别纠错跳过：{friendly_error_message(error)}", "ASR", "yellow")
-            return
-
-        for segment in changed:
-            if self._stopping.is_set() or self._paused.is_set():
-                return
-            try:
-                translated_text = self._translate_text(
-                    sentence=segment.source_text,
-                    target_language=self.config.translation_language,
-                    previous_chunks=self.previous_chunks,
-                    topic=self.config.topic,
-                    source_language=getattr(self.config, "input_language", "en"),
-                    translation_status=STATUS_FINAL,
-                ).strip()
-                self.segment_store.update_latest_revision_translation(
-                    segment.segment_id,
-                    translated_text,
-                )
-                self._log_revision(segment)
-            except Exception as error:  # pragma: no cover - external model resilience
-                self.logger.log_panel(
-                    f"识别纠错重译跳过 {segment.segment_id}：{friendly_error_message(error)}",
-                    "ASR",
-                    "yellow",
-                )
-        if changed:
+        decision = self.revision_coordinator._correct_sources(
+            self.segment_store,
+            previous_chunks=self.previous_chunks,
+            topic=self.config.topic,
+            source_language=getattr(self.config, "input_language", "en"),
+            on_source_revision=self._retranslate_source_revision,
+        )
+        self._handle_revision_decisions((decision,))
+        if decision.changed_segments:
             self._sync_previous_chunks()
+
+    def _retranslate_source_revision(self, segment: Segment) -> None:
+        if self._stopping.is_set() or self._paused.is_set():
+            return
+        translated_text = self._translate_text(
+            sentence=segment.source_text,
+            target_language=self.config.translation_language,
+            previous_chunks=self.previous_chunks,
+            topic=self.config.topic,
+            source_language=getattr(self.config, "input_language", "en"),
+            translation_status=STATUS_FINAL,
+        ).strip()
+        self.segment_store.update_latest_revision_translation(
+            segment.segment_id,
+            translated_text,
+        )
+
+    def _handle_revision_decisions(self, decisions: Sequence[RevisionDecision]) -> None:
+        for decision in decisions:
+            if decision.error_message:
+                self._log_revision_decision_error(decision)
+            for segment in decision.changed_segments:
+                self._log_revision(segment)
+
+    def _log_revision_decision_error(self, decision: RevisionDecision) -> None:
+        if decision.revision_type == REVISION_SOURCE:
+            self.logger.log_panel(
+                f"识别纠错跳过：{friendly_error_message(decision.error_message)}",
+                "ASR",
+                "yellow",
+            )
+            return
+        if decision.revision_type == REVISION_TRANSLATION:
+            self.logger.log_panel(
+                f"修正跳过：{friendly_error_message(decision.error_message)}",
+                "CORRECTION",
+                "yellow",
+            )
+            return
+        self.logger.log_panel(
+            f"修正跳过：{friendly_error_message(decision.error_message)}",
+            "CORRECTION",
+            "yellow",
+        )
 
     def _sync_previous_chunks(self) -> None:
         self.previous_chunks.clear()
@@ -1500,7 +1831,17 @@ class InterpretationPipeline:
                 self.tts_queue.task_done()
                 continue
             tts_started_at: float | None = None
+            original_tts_speed: float | None = None
             try:
+                if not self._wait_for_tts_delay_buffer(item):
+                    continue
+                if self._is_superseded_tts_work_item(item):
+                    self._increment_tts_dropped(1)
+                    self._emit_provider_health(
+                        ProviderHealth(name="tts", status="queued", message="已跳过被修正版替换的旧译文。")
+                    )
+                    self._log_pipeline_metrics(PipelineMetrics(stage="tts_superseded"))
+                    continue
                 with self._tts_lock:
                     self._tts_current_item = item
                     self._tts_stop_requested.clear()
@@ -1508,6 +1849,7 @@ class InterpretationPipeline:
                         self._tts_started_segments.add(item.segment_id)
                 self._emit_provider_health(ProviderHealth(name="tts", status="running", message="正在播报稳定译文。"))
                 self._log_pipeline_metrics(PipelineMetrics(stage="tts_running"))
+                original_tts_speed = self._adapt_tts_speed_for_backlog()
                 tts_started_at = time.monotonic()
                 self.tts_engine.speak(item.text, self.config.output_device_index)
                 tts_ms = (time.monotonic() - tts_started_at) * 1000.0
@@ -1538,6 +1880,8 @@ class InterpretationPipeline:
                 self.logger.log_panel(message, "TTS", "yellow")
                 self._log_pipeline_metrics(PipelineMetrics(stage="tts_failed", tts_ms=tts_ms))
             finally:
+                if original_tts_speed is not None and self.tts_engine is not None:
+                    setattr(self.tts_engine, "speed", original_tts_speed)
                 with self._tts_lock:
                     self._tts_current_item = None
                     self._tts_stop_requested.clear()

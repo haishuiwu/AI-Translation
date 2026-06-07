@@ -61,6 +61,29 @@ class ASRRealtimeConfigTests(unittest.TestCase):
         self.assertTrue(config.streaming_asr_enabled)
         self.assertFalse(config.whisper_internal_vad)
 
+    def test_streaming_translation_can_be_disabled_from_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--no-streaming-translation",
+                    "--translation-stream-update-interval-ms",
+                    "25",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertFalse(config.streaming_translation_enabled)
+        self.assertEqual(config.translation_stream_update_interval_ms, 25)
+
     def test_explicit_cli_values_override_preset_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             args = parse_args(
@@ -163,6 +186,9 @@ class ASRRealtimeConfigTests(unittest.TestCase):
         self.assertEqual(config.tts_voice, "zh-CN-XiaoxiaoNeural")
         self.assertEqual(config.tts_speed, 1.0)
         self.assertEqual(config.tts_queue_max, 3)
+        self.assertEqual(config.tts_delay_buffer_ms, 600)
+        self.assertTrue(config.tts_compaction_enabled)
+        self.assertFalse(config.tts_adaptive_speed_enabled)
 
     def test_no_asr_fallback_and_reconnect_attempts_are_configurable(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -219,6 +245,10 @@ class ASRRealtimeConfigTests(unittest.TestCase):
                     "--tts",
                     "--tts-queue-max",
                     "2",
+                    "--tts-delay-buffer-ms",
+                    "250",
+                    "--no-tts-compaction",
+                    "--tts-adaptive-speed",
                     "--log-file",
                     str(Path(temp_dir) / "log.txt"),
                 ]
@@ -233,8 +263,35 @@ class ASRRealtimeConfigTests(unittest.TestCase):
 
         self.assertTrue(config.enable_tts)
         self.assertEqual(config.tts_queue_max, 2)
+        self.assertEqual(config.tts_delay_buffer_ms, 250)
+        self.assertFalse(config.tts_compaction_enabled)
+        self.assertTrue(config.tts_adaptive_speed_enabled)
+        self.assertTrue(config.voice_crosstalk_confirmation_required)
         self.assertEqual(config.presentation_mode, "subtitle_voice")
         self.assertFalse(config.tts_speak_revisions)
+
+    def test_voice_crosstalk_confirmation_can_be_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--presentation-mode",
+                    "subtitle_voice",
+                    "--no-voice-crosstalk-confirmation",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertTrue(config.enable_tts)
+        self.assertFalse(config.voice_crosstalk_confirmation_required)
 
     def test_tts_speak_revisions_is_configurable(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -352,6 +409,56 @@ class ASRRealtimeConfigTests(unittest.TestCase):
         self.assertTrue(config.enable_loopback_input)
         self.assertEqual(config.audio_calibration_seconds, 5.0)
         self.assertFalse(config.audio_quality_warning_enabled)
+
+    def test_v2_remaining_feature_flags_are_configurable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--no-segment-versioning",
+                    "--hide-subtitle-stability",
+                    "--revision-ignore-locked",
+                    "--no-revision-reason",
+                    "--no-revision-undo",
+                    "--revision-large-change-threshold",
+                    "0.2",
+                    "--no-adaptive-realtime",
+                    "--no-session-search",
+                    "--no-session-qa",
+                    "--no-export-markdown",
+                    "--no-export-html",
+                    "--evaluation-manifest",
+                    str(Path(temp_dir) / "manifest.json"),
+                    "--evaluation-output-dir",
+                    str(Path(temp_dir) / "reports"),
+                    "--evaluation-compare-baseline",
+                    str(Path(temp_dir) / "baseline.json"),
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertFalse(config.enable_segment_versioning)
+        self.assertFalse(config.subtitle_show_stability)
+        self.assertFalse(config.revision_respect_locked_segments)
+        self.assertFalse(config.revision_reason_enabled)
+        self.assertFalse(config.revision_undo_enabled)
+        self.assertEqual(config.revision_large_change_threshold, 0.2)
+        self.assertFalse(config.adaptive_realtime_enabled)
+        self.assertFalse(config.session_search_enabled)
+        self.assertFalse(config.session_qa_enabled)
+        self.assertFalse(config.export_markdown_enabled)
+        self.assertFalse(config.export_html_enabled)
+        self.assertEqual(config.evaluation_manifest_path.name, "manifest.json")
+        self.assertEqual(config.evaluation_output_dir.name, "reports")
+        self.assertEqual(config.evaluation_compare_baseline.name, "baseline.json")
 
     def test_tts_provider_voice_speed_model_and_output_device_are_configurable(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

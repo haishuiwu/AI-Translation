@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from src.siminterp.audio.metrics import build_audio_metrics
 from src.siminterp.gui import GuiLogger, SimInterpGUI
+from src.siminterp.presentation import PresentationCoordinator, PresentationMode
 from src.siminterp.segments import SegmentStore
 from src.siminterp.subtitles import SubtitleBuffer
 
@@ -104,6 +105,42 @@ class FakeWheelEvent:
 
 
 class PresentationModeTests(unittest.TestCase):
+    def test_presentation_coordinator_decides_output_surfaces_by_mode(self) -> None:
+        subtitle_only = PresentationCoordinator.from_mode("subtitle_only").decision_for("final")
+        voice_only = PresentationCoordinator.from_mode("voice_only").decision_for("final")
+        subtitle_voice = PresentationCoordinator.from_mode("subtitle_voice").decision_for("final")
+
+        self.assertEqual(subtitle_only.mode, PresentationMode.SUBTITLE_ONLY)
+        self.assertTrue(subtitle_only.show_subtitle)
+        self.assertFalse(subtitle_only.create_tts_worker)
+        self.assertFalse(subtitle_only.enqueue_tts)
+        self.assertTrue(subtitle_only.open_subtitle_window)
+
+        self.assertFalse(voice_only.show_subtitle)
+        self.assertTrue(voice_only.create_tts_worker)
+        self.assertTrue(voice_only.enqueue_tts)
+        self.assertFalse(voice_only.open_subtitle_window)
+
+        self.assertTrue(subtitle_voice.show_subtitle)
+        self.assertTrue(subtitle_voice.create_tts_worker)
+        self.assertTrue(subtitle_voice.enqueue_tts)
+        self.assertTrue(subtitle_voice.open_subtitle_window)
+
+    def test_presentation_coordinator_controls_revised_tts_policy(self) -> None:
+        default_decision = PresentationCoordinator.from_mode("subtitle_voice").decision_for(
+            "revised",
+            segment_started=True,
+        )
+        enabled_decision = PresentationCoordinator.from_mode(
+            "subtitle_voice",
+            tts_speak_revisions=True,
+        ).decision_for("revised", segment_started=True)
+
+        self.assertFalse(default_decision.enqueue_tts)
+        self.assertFalse(default_decision.speak_revision)
+        self.assertTrue(enabled_decision.enqueue_tts)
+        self.assertTrue(enabled_decision.speak_revision)
+
     def test_gui_logger_suppresses_subtitle_callback_when_subtitles_are_disabled(self) -> None:
         subtitle_events: list[tuple[str, str, str, str, str]] = []
         statuses: list[str] = []
@@ -158,6 +195,95 @@ class PresentationModeTests(unittest.TestCase):
 
         self.assertEqual(subtitle_events[0], ("update", "seg_000001", "hello", "你好", "final"))
 
+    def test_gui_revision_records_include_and_render_reason(self) -> None:
+        revision_records: list[dict[str, str]] = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            logger = GuiLogger(
+                Path(temp_dir) / "log.txt",
+                FakeTextWidget(),
+                lambda *event: None,
+                revision_records.append,
+                lambda _record: None,
+                lambda _status: None,
+                lambda _metrics: None,
+                lambda _metrics: None,
+                subtitle_enabled_getter=lambda: False,
+            )
+
+            logger.log_revision(
+                segment_id="seg_000001",
+                source_text="Docker Compose",
+                translated_text="Docker Compose",
+                status="revised",
+                revision_type="source",
+                previous_source_text="doctor compose",
+                previous_translated_text="医生组成",
+                reason="recognized product name",
+            )
+
+        self.assertEqual(revision_records[0]["reason"], "recognized product name")
+
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+        gui.revision_area = FakeTextWidget()
+        gui.revision_records = revision_records
+        gui._terms_for_segment = lambda _segment_id: []
+
+        gui._render_revisions()
+
+        self.assertIn("原因：recognized product name", gui.revision_area.content)
+
+    def test_gui_revision_reason_display_can_be_disabled(self) -> None:
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+        gui.config = SimpleNamespace(revision_reason_enabled=False)
+        gui.revision_area = FakeTextWidget()
+        gui.revision_records = [
+            {
+                "segment_id": "seg_000001",
+                "revision_type": "translation",
+                "previous_source_text": "hello",
+                "revised_source_text": "hello",
+                "previous_translated_text": "旧译文",
+                "revised_translated_text": "新译文",
+                "reason": "context correction",
+            }
+        ]
+        gui._terms_for_segment = lambda _segment_id: []
+
+        gui._render_revisions()
+
+        self.assertNotIn("原因：context correction", gui.revision_area.content)
+
+    def test_gui_revision_records_distinguish_minor_and_major_changes(self) -> None:
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+        gui.revision_area = FakeTextWidget()
+        gui.revision_records = [
+            {
+                "segment_id": "seg_000001",
+                "revision_type": "translation",
+                "previous_source_text": "hello world",
+                "revised_source_text": "hello world",
+                "previous_translated_text": "hello world",
+                "revised_translated_text": "hello, world",
+            },
+            {
+                "segment_id": "seg_000002",
+                "revision_type": "translation",
+                "previous_source_text": "service is ready",
+                "revised_source_text": "service is ready",
+                "previous_translated_text": "service is ready",
+                "revised_translated_text": "deployment rolled back after the readiness probe failed",
+            },
+        ]
+        gui._terms_for_segment = lambda _segment_id: []
+
+        gui._render_revisions()
+
+        self.assertIn("轻微译文修正", gui.revision_area.content)
+        self.assertIn("大幅译文修正", gui.revision_area.content)
+        self.assertIn("译文前：hello world", gui.revision_area.content)
+        self.assertIn("译文后：hello, world", gui.revision_area.content)
+
     def test_subtitle_session_version_ignores_stale_callbacks(self) -> None:
         gui = SimInterpGUI.__new__(SimInterpGUI)
         gui.config = SimpleNamespace(enable_subtitle=True)
@@ -187,6 +313,23 @@ class PresentationModeTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].segment_id, "seg_new")
 
+    def test_subtitle_entry_uses_presentation_coordinator_over_stale_flag(self) -> None:
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+        gui.root = FakeRoot()
+        gui.subtitle_buffer = SubtitleBuffer(max_lines=3)
+        gui._subtitle_session_version = 1
+        gui._render_subtitles = lambda: None
+
+        gui.config = SimpleNamespace(presentation_mode="voice_only", enable_subtitle=True)
+        gui._on_subtitle_entry("update", "seg_voice", "voice source", "语音译文", "final")
+        self.assertEqual(gui.subtitle_buffer.entries(), [])
+
+        gui.config = SimpleNamespace(presentation_mode="subtitle_voice", enable_subtitle=False)
+        gui._on_subtitle_entry("update", "seg_both", "both source", "字幕译文", "final")
+        entries = gui.subtitle_buffer.entries()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].segment_id, "seg_both")
+
     def test_subtitle_render_skips_unchanged_main_text_refresh(self) -> None:
         gui = SimInterpGUI.__new__(SimInterpGUI)
         gui.config = SimpleNamespace(subtitle_bilingual=False)
@@ -211,6 +354,8 @@ class PresentationModeTests(unittest.TestCase):
 
         self.assertEqual(gui.subtitle_area.delete_count, 2)
         self.assertIn("[已修正] 译文一修正", gui.subtitle_area.content)
+        self.assertNotIn("原因：", gui.subtitle_area.content)
+        self.assertNotIn("译文前：", gui.subtitle_area.content)
 
     def test_lock_latest_subtitle_updates_store_buffer_and_revision_notice(self) -> None:
         store = SegmentStore()
@@ -257,6 +402,121 @@ class PresentationModeTests(unittest.TestCase):
         self.assertFalse(segment.locked)
         self.assertFalse(entries[0].locked)
         self.assertIn("已解锁当前字幕", gui.status_var.value)
+
+    def test_bookmark_selected_transcript_entry_updates_store_buffer_and_revision_notice(self) -> None:
+        store = SegmentStore()
+        first = store.add("source one", "译文一")
+        second = store.add("source two", "译文二")
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+        gui.config = SimpleNamespace(subtitle_bilingual=False, enable_subtitle=True)
+        gui.root = FakeRoot()
+        gui.pipeline = SimpleNamespace(segment_store=store)
+        gui.subtitle_buffer = SubtitleBuffer(max_lines=3)
+        gui.subtitle_area = FakeSubtitleArea()
+        gui.subtitle_window = FakeSubtitleWindow()
+        gui.subtitle_session_count_var = FakeVar()
+        gui.status_var = FakeVar()
+        gui.revision_summary_var = FakeVar()
+        gui.revision_area = FakeTextWidget()
+        gui.revision_records = []
+        gui.terminology_hit_terms = []
+        gui.terminology_hit_total = 0
+        gui._subtitle_follow_latest = True
+        gui._rendering_subtitles = False
+        gui._subtitle_render_signature = None
+        for segment in (first, second):
+            gui.subtitle_buffer.update(
+                segment.segment_id,
+                segment.source_text,
+                segment.translated_text,
+                segment.status,
+                version=segment.version,
+                stability=segment.stability,
+                locked=segment.locked,
+            )
+        gui._selected_text = lambda _widget: "译文一"
+
+        with patch("src.siminterp.gui.simpledialog.askstring", return_value="重点复看"):
+            gui.bookmark_latest_subtitle()
+
+        entries = gui.subtitle_buffer.entries()
+        self.assertTrue(first.bookmark)
+        self.assertFalse(second.bookmark)
+        self.assertTrue(entries[0].bookmark)
+        self.assertEqual(entries[0].bookmark_note, "重点复看")
+        self.assertIn("[书签] 译文一", gui.subtitle_area.content)
+        self.assertIn("备注：重点复看", gui.revision_area.content)
+        self.assertIn("书签 1", gui.revision_summary_var.value)
+
+        gui.clear_latest_bookmark()
+
+        entries = gui.subtitle_buffer.entries()
+        self.assertFalse(first.bookmark)
+        self.assertFalse(entries[0].bookmark)
+        self.assertIn("已取消书签", gui.status_var.value)
+
+    def test_undo_latest_revision_restores_same_subtitle_entry(self) -> None:
+        store = SegmentStore()
+        segment = store.add("doctor compose", "医生组成")
+        store.apply_revisions(
+            [
+                {
+                    "segment_id": segment.segment_id,
+                    "source_text": "Docker Compose",
+                    "translated_text": "Docker Compose",
+                    "changed": True,
+                    "reason": "technical term correction",
+                }
+            ]
+        )
+        gui = SimInterpGUI.__new__(SimInterpGUI)
+        gui.config = SimpleNamespace(subtitle_bilingual=False, enable_subtitle=True)
+        gui.root = FakeRoot()
+        gui.pipeline = SimpleNamespace(segment_store=store)
+        gui.subtitle_buffer = SubtitleBuffer(max_lines=3)
+        gui.subtitle_area = FakeSubtitleArea()
+        gui.subtitle_window = FakeSubtitleWindow()
+        gui.subtitle_session_count_var = FakeVar()
+        gui.status_var = FakeVar()
+        gui.revision_summary_var = FakeVar()
+        gui.revision_area = FakeTextWidget()
+        gui.revision_records = [
+            {
+                "segment_id": segment.segment_id,
+                "revision_type": "translation",
+                "previous_source_text": "doctor compose",
+                "revised_source_text": "Docker Compose",
+                "previous_translated_text": "医生组成",
+                "revised_translated_text": "Docker Compose",
+                "reason": "technical term correction",
+            }
+        ]
+        gui.terminology_hit_terms = []
+        gui.terminology_hit_records = []
+        gui.terminology_hit_total = 0
+        gui._subtitle_follow_latest = True
+        gui._rendering_subtitles = False
+        gui._subtitle_render_signature = None
+        gui.subtitle_buffer.update(
+            segment.segment_id,
+            segment.source_text,
+            segment.translated_text,
+            segment.status,
+            version=segment.version,
+            stability=segment.stability,
+            locked=segment.locked,
+        )
+
+        gui.undo_latest_revision()
+
+        entries = gui.subtitle_buffer.entries()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].segment_id, segment.segment_id)
+        self.assertEqual(entries[0].source_text, "doctor compose")
+        self.assertEqual(entries[0].translated_text, "医生组成")
+        self.assertEqual(segment.revision_history, [])
+        self.assertIn("已撤销最近修正", gui.status_var.value)
+        self.assertIn("撤销修正", gui.revision_area.content)
 
     def test_voice_only_mode_does_not_open_subtitle_window(self) -> None:
         gui = SimInterpGUI.__new__(SimInterpGUI)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 from openai import OpenAI
 
@@ -11,6 +11,7 @@ from ..events import STATUS_FINAL, STATUS_PARTIAL
 from ..languages import language_prompt_name
 from ..openai_models import RESPONSES_ONLY_MODELS
 from ..scenario_presets import scenario_values
+from ..session_memory import NO_SESSION_EVIDENCE_ANSWER, build_session_qa_context
 
 
 @dataclass(slots=True)
@@ -44,6 +45,30 @@ class OpenAITranslator:
         if self.model in RESPONSES_ONLY_MODELS:
             return self._translate_with_responses(user_prompt)
         return self._translate_with_chat_completions(user_prompt)
+
+    def translate_stream(
+        self,
+        sentence: str,
+        target_language: str,
+        previous_chunks: Sequence[str],
+        topic: str,
+        source_language: str = "",
+        translation_status: str = STATUS_FINAL,
+        merge_candidates: Sequence[str] = (),
+    ) -> Iterator[str]:
+        user_prompt = self._build_prompt(
+            sentence,
+            target_language,
+            previous_chunks,
+            topic,
+            source_language,
+            translation_status=translation_status,
+            merge_candidates=merge_candidates,
+        )
+        if self.model in RESPONSES_ONLY_MODELS:
+            yield from self._translate_stream_with_responses(user_prompt)
+        else:
+            yield from self._translate_stream_with_chat_completions(user_prompt)
 
     def request_segment_revisions(
         self,
@@ -80,6 +105,18 @@ class OpenAITranslator:
         if self.model in RESPONSES_ONLY_MODELS:
             return self._generate_recap_with_responses(user_prompt)
         return self._generate_recap_with_chat_completions(user_prompt)
+
+    def answer_session_question(
+        self,
+        snapshot: Any,
+        question: str,
+        target_language: str,
+        topic: str,
+    ) -> str:
+        user_prompt = self._build_session_qa_prompt(snapshot, question, target_language, topic)
+        if self.model in RESPONSES_ONLY_MODELS:
+            return self._answer_session_question_with_responses(user_prompt)
+        return self._answer_session_question_with_chat_completions(user_prompt)
 
     def _build_prompt(
         self,
@@ -154,7 +191,9 @@ class OpenAITranslator:
             "or translation errors using the available context. Keep accurate segments unchanged. "
             "The source language is {source_language}; translate into {target_language}. "
             "Return ONLY a JSON array. Each item must have exactly these keys: "
-            "segment_id, source_text, translated_text, changed. Use changed=false for unchanged segments. "
+            "segment_id, source_text, translated_text, changed, reason. "
+            "Use changed=false and reason=\"\" for unchanged segments. "
+            "For changed segments, reason must briefly explain the correction. "
             "Do not include markdown, comments, explanations, or extra keys.\n\n"
             "Source Language: {source_language}\n"
             "Target Language: {target_language}\n"
@@ -197,7 +236,9 @@ class OpenAITranslator:
             "errors in source_text. Do not translate. Preserve the original language and speaker intent. "
             "The expected source language is {source_language}. "
             "Keep accurate source_text unchanged. Return ONLY a JSON array. Each item must have exactly "
-            "these keys: segment_id, source_text, changed. Use changed=false for unchanged segments. "
+            "these keys: segment_id, source_text, changed, reason. "
+            "Use changed=false and reason=\"\" for unchanged segments. "
+            "For changed segments, reason must briefly explain the recognition correction. "
             "Do not include markdown, comments, explanations, or extra keys.\n\n"
             "Source Language: {source_language}\n"
             "Recent Segments: {segments}\n"
@@ -239,6 +280,32 @@ class OpenAITranslator:
             segments=json.dumps(rows, ensure_ascii=False),
         )
 
+    def _build_session_qa_prompt(self, snapshot: Any, question: str, target_language: str, topic: str) -> str:
+        context = build_session_qa_context(snapshot, question)
+        if not context.question:
+            raise ValueError("问题不能为空。")
+        if context.is_empty:
+            raise ValueError("当前会话中没有可问答的记录。")
+        target_name = language_prompt_name(target_language)
+        topic_line = topic or "General live interpretation session"
+        return (
+            "Answer the user's question in {language} using ONLY the current live interpretation "
+            "session records below. Do not use outside knowledge, assumptions, or general background "
+            "that is not supported by these records. If the records do not contain clear evidence, "
+            "answer exactly: {no_evidence_answer}\n"
+            "When evidence is available, cite the relevant segment_id or time in the answer. "
+            "Keep the answer concise and faithful to the session.\n\n"
+            "Topic: {topic}\n"
+            "Question: {question}\n"
+            "Current Session Records: {segments}"
+        ).format(
+            language=target_name,
+            no_evidence_answer=NO_SESSION_EVIDENCE_ANSWER,
+            topic=topic_line,
+            question=context.question,
+            segments=json.dumps(context.rows, ensure_ascii=False),
+        )
+
     def _translation_system_prompt(self) -> str:
         scenario = scenario_values(self.scenario_preset)
         return (
@@ -264,6 +331,15 @@ class OpenAITranslator:
             "You summarize completed live interpretation sessions for study, meeting, and course review. "
             f"Scenario: {scenario.label}. "
             "Be faithful to the provided session records and do not add unsupported facts."
+        )
+
+    def _qa_system_prompt(self) -> str:
+        scenario = scenario_values(self.scenario_preset)
+        return (
+            "You answer questions about a live interpretation session. "
+            f"Scenario: {scenario.label}. "
+            "Ground every answer in the provided session records. "
+            f"If the records lack clear evidence, answer exactly: {NO_SESSION_EVIDENCE_ANSWER}"
         )
 
     def _translate_with_chat_completions(self, user_prompt: str) -> str:
@@ -302,6 +378,38 @@ class OpenAITranslator:
                 {
                     "role": "system",
                     "content": self._recap_system_prompt(),
+                },
+                {"role": "user", "content": user_prompt},
+            ],
+        )
+        return response.choices[0].message.content.strip()
+
+    def _translate_stream_with_chat_completions(self, user_prompt: str) -> Iterator[str]:
+        stream = self.client.chat.completions.create(
+            model=self.model,
+            temperature=self.temperature,
+            stream=True,
+            messages=[
+                {
+                    "role": "system",
+                    "content": self._translation_system_prompt(),
+                },
+                {"role": "user", "content": user_prompt},
+            ],
+        )
+        for chunk in stream:
+            text = self._extract_chat_stream_delta(chunk)
+            if text:
+                yield text
+
+    def _answer_session_question_with_chat_completions(self, user_prompt: str) -> str:
+        response = self.client.chat.completions.create(
+            model=self.model,
+            temperature=0.0,
+            messages=[
+                {
+                    "role": "system",
+                    "content": self._qa_system_prompt(),
                 },
                 {"role": "user", "content": user_prompt},
             ],
@@ -386,6 +494,62 @@ class OpenAITranslator:
         )
         return self._extract_response_text(response)
 
+    def _translate_stream_with_responses(self, user_prompt: str) -> Iterator[str]:
+        stream = self.client.responses.create(
+            model=self.model,
+            stream=True,
+            input=[
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": self._translation_system_prompt(),
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": user_prompt,
+                        }
+                    ],
+                },
+            ],
+        )
+        for event in stream:
+            text = self._extract_response_stream_delta(event)
+            if text:
+                yield text
+
+    def _answer_session_question_with_responses(self, user_prompt: str) -> str:
+        response = self.client.responses.create(
+            model=self.model,
+            input=[
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": self._qa_system_prompt(),
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": user_prompt,
+                        }
+                    ],
+                },
+            ],
+        )
+        return self._extract_response_text(response)
+
     def _extract_response_text(self, response: Any) -> str:
         output_text = getattr(response, "output_text", None)
         if isinstance(output_text, str) and output_text.strip():
@@ -419,6 +583,44 @@ class OpenAITranslator:
                 return "\n".join(part.strip() for part in collected if part).strip()
 
         raise ValueError("No text content returned from OpenAI response.")
+
+    @classmethod
+    def _extract_chat_stream_delta(cls, chunk: Any) -> str:
+        choices = cls._get_value(chunk, "choices", [])
+        if not choices:
+            return ""
+        choice = choices[0]
+        delta = cls._get_value(choice, "delta", {})
+        return cls._text_from_content(cls._get_value(delta, "content", ""))
+
+    @classmethod
+    def _extract_response_stream_delta(cls, event: Any) -> str:
+        event_type = str(cls._get_value(event, "type", "") or "")
+        if event_type and event_type not in {
+            "response.output_text.delta",
+            "response.text.delta",
+            "output_text.delta",
+        }:
+            return ""
+        return cls._text_from_content(cls._get_value(event, "delta", ""))
+
+    @staticmethod
+    def _get_value(value: Any, key: str, default: Any = None) -> Any:
+        if isinstance(value, dict):
+            return value.get(key, default)
+        return getattr(value, key, default)
+
+    @classmethod
+    def _text_from_content(cls, content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, dict):
+            if isinstance(content.get("text"), str):
+                return content["text"]
+            return "".join(cls._text_from_content(item) for item in content.values())
+        if isinstance(content, Iterable):
+            return "".join(cls._text_from_content(item) for item in content)
+        return ""
 
     @staticmethod
     def _collect_text_blocks(content: Any) -> list[str]:

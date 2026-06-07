@@ -1,0 +1,266 @@
+{
+  "manifest_version": 1,
+  "description": "Realtime interpretation evaluation fixtures for local regression checks. Audio files are placeholders unless supplied locally.",
+  "fixtures": [
+    {
+      "id": "technical-short-text",
+      "title": "Technical Short Text",
+      "scenario_tags": ["technical", "course"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "Kubernetes schedules containers across nodes while the API server tracks cluster state.",
+      "expected_terms": ["Kubernetes", "API server", "cluster"],
+      "notes": "Short text fixture for fast regression checks."
+    },
+    {
+      "id": "ordinary-short-01",
+      "title": "Ordinary Short 01",
+      "scenario_tags": ["general", "short"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "Please mute your microphone when you are not speaking.",
+      "expected_terms": [],
+      "notes": "General meeting instruction."
+    },
+    {
+      "id": "ordinary-short-02",
+      "title": "Ordinary Short 02",
+      "scenario_tags": ["general", "short"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "The next session will start after a ten minute break.",
+      "expected_terms": [],
+      "notes": "General schedule sentence."
+    },
+    {
+      "id": "ordinary-short-03",
+      "title": "Ordinary Short 03",
+      "scenario_tags": ["general", "short"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "Could you share the slides with everyone after the call?",
+      "expected_terms": [],
+      "notes": "Common meeting request."
+    },
+    {
+      "id": "ordinary-short-04",
+      "title": "Ordinary Short 04",
+      "scenario_tags": ["course", "short"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "Today we will review the homework and answer questions.",
+      "expected_terms": [],
+      "notes": "Course opening sentence."
+    },
+    {
+      "id": "ordinary-short-05",
+      "title": "Ordinary Short 05",
+      "scenario_tags": ["conference", "short"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "Thank you for joining from different time zones.",
+      "expected_terms": [],
+      "notes": "Conference greeting."
+    },
+    {
+      "id": "ordinary-short-06",
+      "title": "Ordinary Short 06",
+      "scenario_tags": ["general", "short"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "The report needs one more review before we publish it.",
+      "expected_terms": [],
+      "notes": "Office workflow sentence."
+    },
+    {
+      "id": "ordinary-short-07",
+      "title": "Ordinary Short 07",
+      "scenario_tags": ["course", "short"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "Pause the video if you need more time to read the example.",
+      "expected_terms": [],
+      "notes": "Online course instruction."
+    },
+    {
+      "id": "ordinary-short-08",
+      "title": "Ordinary Short 08",
+      "scenario_tags": ["conference", "short"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "We will collect feedback at the end of the panel.",
+      "expected_terms": [],
+      "notes": "Conference logistics sentence."
+    },
+    {
+      "id": "ordinary-short-09",
+      "title": "Ordinary Short 09",
+      "scenario_tags": ["general", "short"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "The room is a little noisy, so I will speak closer to the microphone.",
+      "expected_terms": ["microphone"],
+      "notes": "Audio-quality related sentence."
+    },
+    {
+      "id": "ordinary-short-10",
+      "title": "Ordinary Short 10",
+      "scenario_tags": ["general", "short"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "Let us confirm the action items before we leave.",
+      "expected_terms": [],
+      "notes": "Meeting wrap-up sentence."
+    },
+    {
+      "id": "technical-term-01",
+      "title": "Technical Term 01",
+      "scenario_tags": ["technical", "term"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "Docker Compose starts the database before the API gateway.",
+      "expected_terms": ["Docker Compose", "API gateway"],
+      "notes": "Container tooling terminology."
+    },
+    {
+      "id": "technical-term-02",
+      "title": "Technical Term 02",
+      "scenario_tags": ["technical", "term"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "The load balancer forwards traffic to healthy pods.",
+      "expected_terms": ["load balancer", "pods"],
+      "notes": "Kubernetes networking terminology."
+    },
+    {
+      "id": "technical-term-03",
+      "title": "Technical Term 03",
+      "scenario_tags": ["technical", "term"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "A readiness probe prevents requests from reaching an unready container.",
+      "expected_terms": ["readiness probe", "container"],
+      "notes": "Cloud native health-check terminology."
+    },
+    {
+      "id": "technical-term-04",
+      "title": "Technical Term 04",
+      "scenario_tags": ["technical", "term"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "The model uses retrieval augmented generation for grounded answers.",
+      "expected_terms": ["retrieval augmented generation", "grounded"],
+      "notes": "AI terminology."
+    },
+    {
+      "id": "technical-term-05",
+      "title": "Technical Term 05",
+      "scenario_tags": ["technical", "term"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "Average Lagging measures how far the translation falls behind the source.",
+      "expected_terms": ["Average Lagging", "translation"],
+      "notes": "Simultaneous translation metric."
+    },
+    {
+      "id": "technical-term-06",
+      "title": "Technical Term 06",
+      "scenario_tags": ["technical", "term"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "The WebSocket stream sends partial results before the final transcript.",
+      "expected_terms": ["WebSocket", "partial results", "final transcript"],
+      "notes": "Streaming ASR terminology."
+    },
+    {
+      "id": "technical-term-07",
+      "title": "Technical Term 07",
+      "scenario_tags": ["technical", "term"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "Noise suppression improves recognition when the room has background chatter.",
+      "expected_terms": ["Noise suppression", "recognition"],
+      "notes": "Audio frontend terminology."
+    },
+    {
+      "id": "technical-term-08",
+      "title": "Technical Term 08",
+      "scenario_tags": ["technical", "term"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "WASAPI loopback captures system playback without using the speaker and microphone path.",
+      "expected_terms": ["WASAPI loopback", "system playback", "microphone"],
+      "notes": "Windows input-source terminology."
+    },
+    {
+      "id": "technical-term-09",
+      "title": "Technical Term 09",
+      "scenario_tags": ["technical", "term"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "The revision coordinator skips a locked segment during automatic correction.",
+      "expected_terms": ["revision coordinator", "locked segment"],
+      "notes": "V2 revision workflow terminology."
+    },
+    {
+      "id": "technical-term-10",
+      "title": "Technical Term 10",
+      "scenario_tags": ["technical", "term"],
+      "source_language": "en",
+      "target_language": "zh",
+      "text": "The evaluation manifest records expected terms and scenario tags for every fixture.",
+      "expected_terms": ["evaluation manifest", "expected terms", "scenario tags"],
+      "notes": "Evaluation terminology."
+    },
+    {
+      "id": "conference-audio-placeholder",
+      "title": "Conference Audio Placeholder",
+      "scenario_tags": ["conference", "audio"],
+      "source_language": "en",
+      "target_language": "zh",
+      "audio_path": "audio/conference-sample.wav",
+      "expected_terms": ["latency", "translation"],
+      "notes": "The audio file is intentionally not committed; loaders should report a skip reason."
+    },
+    {
+      "id": "course-audio-placeholder",
+      "title": "Course Audio Placeholder",
+      "scenario_tags": ["course", "audio"],
+      "source_language": "en",
+      "target_language": "zh",
+      "audio_path": "audio/course-sample.wav",
+      "expected_terms": ["homework", "example"],
+      "notes": "Place a local course clip here for manual regression runs."
+    },
+    {
+      "id": "meeting-audio-placeholder",
+      "title": "Meeting Audio Placeholder",
+      "scenario_tags": ["meeting", "audio"],
+      "source_language": "en",
+      "target_language": "zh",
+      "audio_path": "audio/meeting-sample.wav",
+      "expected_terms": ["action items", "feedback"],
+      "notes": "Place a local meeting clip here for manual regression runs."
+    },
+    {
+      "id": "noise-audio-placeholder",
+      "title": "Noise Audio Placeholder",
+      "scenario_tags": ["noisy", "audio"],
+      "source_language": "en",
+      "target_language": "zh",
+      "audio_path": "audio/noisy-room-sample.wav",
+      "expected_terms": ["noise suppression", "microphone"],
+      "notes": "Noisy input scenario placeholder."
+    },
+    {
+      "id": "virtual-input-audio-placeholder",
+      "title": "Virtual Input Audio Placeholder",
+      "scenario_tags": ["virtual-input", "audio"],
+      "source_language": "en",
+      "target_language": "zh",
+      "audio_path": "audio/virtual-input-sample.wav",
+      "expected_terms": ["system playback", "virtual audio"],
+      "notes": "Virtual sound card or system mix scenario placeholder."
+    }
+  ]
+}

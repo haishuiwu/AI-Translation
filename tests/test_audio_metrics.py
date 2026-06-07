@@ -7,6 +7,7 @@ from src.siminterp.audio.devices import (
     classify_input_source,
     classify_output_target,
     output_target_label,
+    should_prompt_for_crosstalk,
     source_type_label,
 )
 from src.siminterp.audio.frontend import AudioFrontendState
@@ -103,6 +104,7 @@ class AudioMetricsTests(unittest.TestCase):
         self.assertEqual(classify_output_target(None, is_default=True), "speaker")
         self.assertEqual(classify_output_target("Speakers (Realtek Audio)"), "speaker")
         self.assertEqual(classify_output_target("USB Headphones"), "headphones")
+        self.assertEqual(classify_output_target("Bluetooth Headset"), "headphones")
         self.assertEqual(classify_output_target("VB-Audio Virtual Cable"), "virtual")
         self.assertEqual(source_type_label("loopback"), "系统回放")
         self.assertEqual(source_type_label("virtual"), "虚拟声卡")
@@ -145,10 +147,33 @@ class AudioMetricsTests(unittest.TestCase):
 
         self.assertEqual(subtitle_only.level, "none")
         self.assertFalse(subtitle_only.requires_confirmation)
-        self.assertEqual(virtual_input.level, "medium")
+        self.assertEqual(virtual_input.level, "low")
         self.assertFalse(virtual_input.requires_confirmation)
-        self.assertEqual(loopback_input.level, "medium")
+        self.assertEqual(loopback_input.level, "low")
         self.assertFalse(loopback_input.requires_confirmation)
+
+    def test_crosstalk_prompt_policy_only_prompts_high_risk_when_required(self) -> None:
+        high_risk = assess_crosstalk_risk(
+            input_source_type="microphone",
+            output_target_type="speaker",
+            presentation_mode="subtitle_voice",
+        )
+        low_risk = assess_crosstalk_risk(
+            input_source_type="system",
+            output_target_type="speaker",
+            presentation_mode="subtitle_voice",
+        )
+        unknown_risk = assess_crosstalk_risk(
+            input_source_type="unknown",
+            output_target_type="speaker",
+            presentation_mode="voice_only",
+        )
+
+        self.assertTrue(should_prompt_for_crosstalk(high_risk))
+        self.assertFalse(should_prompt_for_crosstalk(high_risk, confirmation_required=False))
+        self.assertFalse(should_prompt_for_crosstalk(low_risk))
+        self.assertEqual(unknown_risk.level, "medium")
+        self.assertFalse(should_prompt_for_crosstalk(unknown_risk))
 
     def test_frontend_state_classifies_continuous_low_volume(self) -> None:
         state = AudioFrontendState(window_seconds=3)

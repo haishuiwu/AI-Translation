@@ -60,6 +60,7 @@ def parse_source_revision_payload(raw_response: str, allowed_ids: set[str]) -> l
                 "segment_id": segment_id,
                 "source_text": str(item.get("source_text", "")).strip(),
                 "changed": bool(item.get("changed", False)),
+                "reason": str(item.get("reason", "")).strip(),
             }
         )
     return revisions
