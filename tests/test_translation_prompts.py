@@ -91,8 +91,9 @@ class TranslationPromptTests(unittest.TestCase):
             translation_status=STATUS_PARTIAL,
         )
 
-        self.assertIn("Translation Mode: temporary partial translation", prompt)
-        self.assertIn("Previous Stable Context: None", prompt)
+        self.assertIn("partial live transcript", prompt)
+        self.assertIn("Partial Transcript: This is still changing", prompt)
+        self.assertNotIn("Previous Stable Context", prompt)
 
     def test_translation_prompt_supports_auto_detected_source_language(self) -> None:
         translator = OpenAITranslator(
@@ -127,6 +128,42 @@ class TranslationPromptTests(unittest.TestCase):
 
         self.assertEqual(translated, "你好")
         self.assertTrue(client.completions.last_kwargs["stream"])
+        self.assertEqual(client.completions.last_kwargs["model"], "qwen-plus")
+
+    def test_partial_translation_uses_partial_model_and_compact_system_prompt(self) -> None:
+        client = FakeStreamingClient()
+        translator = OpenAITranslator(
+            client=client,  # type: ignore[arg-type]
+            model="qwen-plus",
+            partial_model="qwen-turbo",
+        )
+
+        "".join(
+            translator.translate_stream(
+                "hello",
+                "zh",
+                [],
+                "",
+                "en",
+                translation_status=STATUS_PARTIAL,
+            )
+        )
+
+        self.assertEqual(client.completions.last_kwargs["model"], "qwen-turbo")
+        system_message = client.completions.last_kwargs["messages"][0]["content"]
+        self.assertIn("low-latency", system_message)
+
+        "".join(
+            translator.translate_stream(
+                "hello",
+                "zh",
+                [],
+                "",
+                "en",
+                translation_status=STATUS_FINAL,
+            )
+        )
+
         self.assertEqual(client.completions.last_kwargs["model"], "qwen-plus")
 
     def test_system_prompt_reflects_scenario_style(self) -> None:

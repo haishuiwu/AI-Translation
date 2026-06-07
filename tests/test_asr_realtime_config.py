@@ -84,6 +84,53 @@ class ASRRealtimeConfigTests(unittest.TestCase):
         self.assertFalse(config.streaming_translation_enabled)
         self.assertEqual(config.translation_stream_update_interval_ms, 25)
 
+    def test_partial_translation_model_defaults_to_qwen_turbo_for_dashscope(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--base-url",
+                    "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    "--model",
+                    "qwen-plus",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertEqual(config.openai_model, "qwen-plus")
+        self.assertEqual(config.partial_translation_model, "qwen-turbo")
+
+    def test_partial_translation_model_can_be_overridden_from_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = parse_args(
+                [
+                    "--gui",
+                    "--model",
+                    "qwen-plus",
+                    "--partial-translation-model",
+                    "qwen-flash",
+                    "--log-file",
+                    str(Path(temp_dir) / "log.txt"),
+                ]
+            )
+
+            with patch("src.siminterp.config.load_environment"), patch.dict(
+                "os.environ",
+                {"OPENAI_API_KEY": "test-key"},
+                clear=True,
+            ):
+                config = build_config(args)
+
+        self.assertEqual(config.partial_translation_model, "qwen-flash")
+
     def test_explicit_cli_values_override_preset_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             args = parse_args(

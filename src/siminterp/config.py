@@ -50,6 +50,7 @@ class AppConfig:
     topic: str
     scenario_preset: str
     openai_model: str
+    partial_translation_model: str
     tts_voice: str
     tts_provider: str
     tts_model: str
@@ -335,6 +336,12 @@ def build_config(args) -> AppConfig:
     )
     if demo_mode and not getattr(args, "model", None) and not os.getenv("OPENAI_TRANSLATION_MODEL"):
         openai_model = REALTIME_DEMO_SETTINGS.openai_model
+    partial_translation_model = (
+        getattr(args, "partial_translation_model", None)
+        or os.getenv("PARTIAL_TRANSLATION_MODEL")
+        or os.getenv("OPENAI_PARTIAL_TRANSLATION_MODEL")
+        or default_partial_translation_model(openai_model, base_url)
+    )
     tts_model = (
         getattr(args, "tts_model", None)
         or os.getenv("OPENAI_TTS_MODEL")
@@ -439,6 +446,7 @@ def build_config(args) -> AppConfig:
         topic=getattr(args, "topic", "") or (REALTIME_DEMO_SETTINGS.topic if demo_mode else ""),
         scenario_preset=scenario_preset,
         openai_model=openai_model,
+        partial_translation_model=partial_translation_model,
         tts_voice=tts_voice,
         tts_provider=tts_provider,
         tts_model=tts_model,
@@ -539,6 +547,18 @@ def _env_bool(name: str, default: bool) -> bool:
 
 def _clamped_float(value, *, minimum: float, maximum: float) -> float:
     return max(minimum, min(maximum, float(value)))
+
+
+def default_partial_translation_model(openai_model: str, base_url: str | None) -> str:
+    model = str(openai_model or "").strip()
+    endpoint = str(base_url or "").strip().casefold()
+    if model.startswith("qwen") or "dashscope.aliyuncs.com" in endpoint:
+        return "qwen-turbo"
+    return model
+
+
+def _default_partial_translation_model(openai_model: str, base_url: str | None) -> str:
+    return default_partial_translation_model(openai_model, base_url)
 
 
 def normalize_presentation_mode(value: str | None, *, default: str = "subtitle_only") -> str:

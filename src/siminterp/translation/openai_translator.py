@@ -18,6 +18,7 @@ from ..session_memory import NO_SESSION_EVIDENCE_ANSWER, build_session_qa_contex
 class OpenAITranslator:
     client: OpenAI
     model: str
+    partial_model: str = ""
     temperature: float = 0.0
     scenario_preset: str = "general"
     terminology: TranslationTerminology = field(default_factory=TranslationTerminology)
@@ -42,9 +43,11 @@ class OpenAITranslator:
             translation_status=translation_status,
             merge_candidates=merge_candidates,
         )
-        if self.model in RESPONSES_ONLY_MODELS:
-            return self._translate_with_responses(user_prompt)
-        return self._translate_with_chat_completions(user_prompt)
+        model = self._translation_model_for_status(translation_status)
+        system_prompt = self._translation_system_prompt_for_status(translation_status)
+        if model in RESPONSES_ONLY_MODELS:
+            return self._translate_with_responses(user_prompt, model=model, system_prompt=system_prompt)
+        return self._translate_with_chat_completions(user_prompt, model=model, system_prompt=system_prompt)
 
     def translate_stream(
         self,
@@ -65,10 +68,12 @@ class OpenAITranslator:
             translation_status=translation_status,
             merge_candidates=merge_candidates,
         )
-        if self.model in RESPONSES_ONLY_MODELS:
-            yield from self._translate_stream_with_responses(user_prompt)
+        model = self._translation_model_for_status(translation_status)
+        system_prompt = self._translation_system_prompt_for_status(translation_status)
+        if model in RESPONSES_ONLY_MODELS:
+            yield from self._translate_stream_with_responses(user_prompt, model=model, system_prompt=system_prompt)
         else:
-            yield from self._translate_stream_with_chat_completions(user_prompt)
+            yield from self._translate_stream_with_chat_completions(user_prompt, model=model, system_prompt=system_prompt)
 
     def request_segment_revisions(
         self,
@@ -128,6 +133,8 @@ class OpenAITranslator:
         translation_status: str = STATUS_FINAL,
         merge_candidates: Sequence[str] = (),
     ) -> str:
+        if translation_status == STATUS_PARTIAL:
+            return self._build_partial_prompt(sentence, target_language, topic, source_language)
         previous_context = "\n".join(chunk for chunk in previous_chunks if chunk).strip()
         if not previous_context:
             previous_context = "None"
@@ -161,6 +168,31 @@ class OpenAITranslator:
             merge_candidates=merge_context,
             topic=topic_line,
             terminology=terminology_rules,
+        )
+
+    def _build_partial_prompt(
+        self,
+        sentence: str,
+        target_language: str,
+        topic: str,
+        source_language: str = "",
+    ) -> str:
+        source_name = language_prompt_name(source_language or self.source_language)
+        target_name = language_prompt_name(target_language)
+        topic_line = topic or "live speech"
+        return (
+            "Translate this partial live transcript from {source_language} into {target_language}. "
+            "It may be incomplete or revised soon. Output ONLY the current best translation. "
+            "Do not add explanations. Preserve product names, API names, and code terms.\n\n"
+            "Source Language: {source_language}\n"
+            "Target Language: {target_language}\n"
+            "Partial Transcript: {sentence}\n"
+            "Topic: {topic}"
+        ).format(
+            source_language=source_name,
+            target_language=target_name,
+            sentence=sentence,
+            topic=topic_line,
         )
 
     def _build_revision_prompt(
@@ -316,6 +348,22 @@ class OpenAITranslator:
             "Follow terminology rules exactly. Output ONLY the translation."
         )
 
+    def _partial_translation_system_prompt(self) -> str:
+        return (
+            "You are a low-latency live subtitle translator. "
+            "Translate incomplete speech quickly and output only the translation."
+        )
+
+    def _translation_system_prompt_for_status(self, status: str) -> str:
+        if status == STATUS_PARTIAL:
+            return self._partial_translation_system_prompt()
+        return self._translation_system_prompt()
+
+    def _translation_model_for_status(self, status: str) -> str:
+        if status == STATUS_PARTIAL and self.partial_model.strip():
+            return self.partial_model.strip()
+        return self.model
+
     def _revision_system_prompt(self) -> str:
         scenario = scenario_values(self.scenario_preset)
         return (
@@ -342,14 +390,20 @@ class OpenAITranslator:
             f"If the records lack clear evidence, answer exactly: {NO_SESSION_EVIDENCE_ANSWER}"
         )
 
-    def _translate_with_chat_completions(self, user_prompt: str) -> str:
+    def _translate_with_chat_completions(
+        self,
+        user_prompt: str,
+        *,
+        model: str | None = None,
+        system_prompt: str | None = None,
+    ) -> str:
         response = self.client.chat.completions.create(
-            model=self.model,
+            model=model or self.model,
             temperature=self.temperature,
             messages=[
                 {
                     "role": "system",
-                    "content": self._translation_system_prompt(),
+                    "content": system_prompt or self._translation_system_prompt(),
                 },
                 {"role": "user", "content": user_prompt},
             ],
@@ -384,15 +438,21 @@ class OpenAITranslator:
         )
         return response.choices[0].message.content.strip()
 
-    def _translate_stream_with_chat_completions(self, user_prompt: str) -> Iterator[str]:
+    def _translate_stream_with_chat_completions(
+        self,
+        user_prompt: str,
+        *,
+        model: str | None = None,
+        system_prompt: str | None = None,
+    ) -> Iterator[str]:
         stream = self.client.chat.completions.create(
-            model=self.model,
+            model=model or self.model,
             temperature=self.temperature,
             stream=True,
             messages=[
                 {
                     "role": "system",
-                    "content": self._translation_system_prompt(),
+                    "content": system_prompt or self._translation_system_prompt(),
                 },
                 {"role": "user", "content": user_prompt},
             ],
@@ -416,16 +476,22 @@ class OpenAITranslator:
         )
         return response.choices[0].message.content.strip()
 
-    def _translate_with_responses(self, user_prompt: str) -> str:
+    def _translate_with_responses(
+        self,
+        user_prompt: str,
+        *,
+        model: str | None = None,
+        system_prompt: str | None = None,
+    ) -> str:
         response = self.client.responses.create(
-            model=self.model,
+            model=model or self.model,
             input=[
                 {
                     "role": "system",
                     "content": [
                         {
                             "type": "input_text",
-                            "text": self._translation_system_prompt(),
+                            "text": system_prompt or self._translation_system_prompt(),
                         }
                     ],
                 },
@@ -494,9 +560,15 @@ class OpenAITranslator:
         )
         return self._extract_response_text(response)
 
-    def _translate_stream_with_responses(self, user_prompt: str) -> Iterator[str]:
+    def _translate_stream_with_responses(
+        self,
+        user_prompt: str,
+        *,
+        model: str | None = None,
+        system_prompt: str | None = None,
+    ) -> Iterator[str]:
         stream = self.client.responses.create(
-            model=self.model,
+            model=model or self.model,
             stream=True,
             input=[
                 {
@@ -504,7 +576,7 @@ class OpenAITranslator:
                     "content": [
                         {
                             "type": "input_text",
-                            "text": self._translation_system_prompt(),
+                            "text": system_prompt or self._translation_system_prompt(),
                         }
                     ],
                 },

@@ -31,6 +31,7 @@ def build_translator(
     return OpenAITranslator(
         client=client,
         model=config.openai_model,
+        partial_model=config.partial_translation_model,
         temperature=config.translation_temperature,
         scenario_preset=config.scenario_preset,
         terminology=terminology or TranslationTerminology(),

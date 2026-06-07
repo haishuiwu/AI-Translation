@@ -303,6 +303,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--partial-translation-model",
+        help=(
+            "Model identifier used for temporary partial subtitles. "
+            "Can be set via PARTIAL_TRANSLATION_MODEL env var."
+        ),
+    )
+    parser.add_argument(
         "--temperature",
         type=float,
         default=0.0,
