@@ -107,7 +107,7 @@ docs/                    PR 分支合入说明
 推荐使用项目内虚拟环境：
 
 ```powershell
-cd D:\桌面\AI-Translation
+cd AI-Translation
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
@@ -115,7 +115,7 @@ python -m venv .venv
 如果已经存在 `.venv`：
 
 ```powershell
-cd D:\桌面\AI-Translation
+cd AI-Translation
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
@@ -194,14 +194,14 @@ React
 启动 GUI：
 
 ```powershell
-cd D:\桌面\AI-Translation
+cd AI-Translation
 .\.venv\Scripts\python.exe -m src.siminterp --gui
 ```
 
 推荐实时 Demo 配置：
 
 ```powershell
-cd D:\桌面\AI-Translation
+cd AI-Translation
 
 .\.venv\Scripts\python.exe -m src.siminterp `
   --gui `
@@ -254,7 +254,7 @@ cd D:\桌面\AI-Translation
 运行完整单元测试：
 
 ```powershell
-cd D:\桌面\AI-Translation
+cd AI-Translation
 .\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
