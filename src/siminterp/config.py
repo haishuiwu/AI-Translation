@@ -183,7 +183,7 @@ def build_config(args) -> AppConfig:
     final_merge_window = max(1, min(5, int(getattr(args, "final_merge_window", 3))))
 
     chunk_history = max(1, int(_value_or_default(getattr(args, "history", None), scenario.chunk_history)))
-    subtitle_font_size = max(12, min(36, int(getattr(args, "subtitle_font_size", 20))))
+    subtitle_font_size = max(8, min(36, int(getattr(args, "subtitle_font_size", 20))))
     subtitle_max_lines = max(3, min(6, int(getattr(args, "subtitle_max_lines", 4))))
     asr_correction_window = max(1, min(3, int(_value_or_default(getattr(args, "asr_correction_window", None), scenario.asr_correction_window))))
     asr_correction_max_revisions = max(1, int(_value_or_default(getattr(args, "asr_correction_max_revisions", None), scenario.asr_correction_max_revisions)))

@@ -91,7 +91,7 @@ class SubtitleWindow:
     def update(self) -> None:
         if self.text is None:
             return
-        lines = self.buffer.render_lines(show_source=self.show_source)
+        lines = self.buffer.render_recent_lines(show_source=self.show_source)
         self.text.configure(state=tk.NORMAL)
         self.text.delete("1.0", tk.END)
         for index, line in enumerate(lines):

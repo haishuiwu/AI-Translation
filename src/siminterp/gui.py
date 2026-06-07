@@ -240,7 +240,7 @@ class SimInterpGUI:
         self.root.title("AI 同声传译助手")
         self.root.geometry("1280x820")
         self.root.minsize(1080, 720)
-        self.root.configure(bg="#eef5f2")
+        self.root.configure(bg="#f4f7fb")
         self.config = config
         self.pipeline: Optional[InterpretationPipeline] = None
         self.is_paused = False
@@ -263,8 +263,9 @@ class SimInterpGUI:
         self.presentation_state_var = tk.StringVar(value=self._presentation_status_text())
         self.tts_state_var = tk.StringVar(value="语音：关闭")
         self.voice_demo_state_var = tk.StringVar(value="语音演示：待命")
-        self.competition_latency_var = tk.StringVar(value="比赛延迟：首临时 -- / Final -- / 平均 --")
-        self.competition_count_var = tk.StringVar(value="比赛统计：修正 0 / 术语 0 / 导出 0 / 片段 0")
+        self.competition_latency_var = tk.StringVar(value="实时延迟：首临时 -- / Final -- / 平均 --")
+        self.competition_count_var = tk.StringVar(value="会话统计：修正 0 / 术语 0 / 导出 0 / 片段 0")
+        self.subtitle_session_count_var = tk.StringVar(value="本次录音已翻译 0 条")
         self.asr_health_var = tk.StringVar(value="ASR：等待启动")
         self.translation_health_var = tk.StringVar(value="翻译：等待启动")
         self.mic_health_var = tk.StringVar(value="麦克风：等待启动")
@@ -280,6 +281,10 @@ class SimInterpGUI:
         self.terminology_hit_terms: list[str] = []
         self.competition_metrics = CompetitionMetricsState()
         self.subtitle_buffer = SubtitleBuffer(max_lines=self.config.subtitle_max_lines)
+        self._subtitle_follow_latest = True
+        self._rendering_subtitles = False
+        self._subtitle_session_version = 0
+        self._subtitle_render_signature: tuple[tuple[str, str], ...] | None = None
         self.session_snapshot: SessionSnapshot | None = None
         self._is_generating_recap = False
         self.subtitle_window = SubtitleWindow(
@@ -351,224 +356,282 @@ class SimInterpGUI:
         except tk.TclError:
             pass
 
-        style.configure("App.TFrame", background="#eef5f2")
+        style.configure("App.TFrame", background="#f4f7fb")
         style.configure("Panel.TFrame", background="#fbfcf8")
         style.configure("Muted.TFrame", background="#f4faf7")
-        style.configure("TLabel", background="#eef5f2", foreground="#111827", font=("", 10))
+        style.configure("TLabel", background="#f4f7fb", foreground="#111827", font=("", 10))
         style.configure("Panel.TLabel", background="#fbfcf8", foreground="#111827", font=("", 10))
-        style.configure("Title.TLabel", background="#eef5f2", foreground="#111827", font=("", 18, "bold"))
+        style.configure("Title.TLabel", background="#f4f7fb", foreground="#111827", font=("", 18, "bold"))
         style.configure("Section.TLabel", background="#fbfcf8", foreground="#374151", font=("", 10, "bold"))
         style.configure("Muted.TLabel", background="#fbfcf8", foreground="#6b7280", font=("", 9))
         style.configure("Status.TLabel", background="#dcfce7", foreground="#14532d", font=("", 10))
-        style.configure("TNotebook", background="#eef5f2", borderwidth=0, tabmargins=(24, 4, 0, 0))
+        style.configure("TNotebook", background="#f4f7fb", borderwidth=0, tabmargins=(24, 4, 0, 0))
         style.configure(
             "TNotebook.Tab",
             padding=(18, 9),
             font=("", 10, "bold"),
-            background="#dce8e3",
+            background="#dbe3ef",
             foreground="#334155",
             borderwidth=0,
         )
         style.map(
             "TNotebook.Tab",
-            background=[("selected", "#fef3c7"), ("active", "#e0f2fe")],
-            foreground=[("selected", "#78350f"), ("active", "#075985")],
-            padding=[("selected", (26, 14)), ("active", (22, 11)), ("!selected", (18, 9))],
+            background=[("selected", "#dbeafe"), ("active", "#ede9fe")],
+            foreground=[("selected", "#1e3a8a"), ("active", "#5b21b6")],
+            padding=[("selected", (22, 12)), ("active", (20, 10)), ("!selected", (18, 9))],
             font=[("selected", ("", 11, "bold")), ("!selected", ("", 10, "bold"))],
         )
         style.configure("TCombobox", padding=4)
+        style.configure("Horizontal.TProgressbar", troughcolor="#e2e8f0", background="#2563eb", bordercolor="#e2e8f0")
         style.configure("Primary.TButton", padding=(14, 8), font=("", 10, "bold"))
         style.configure("Secondary.TButton", padding=(12, 8), font=("", 10))
 
     def _create_runtime_tab(self):
-        surface = tk.Frame(self.main_tab, bg="#eef5f2")
+        surface = tk.Frame(self.main_tab, bg="#f4f7fb")
         surface.pack(fill="both", expand=True)
         surface.grid_columnconfigure(0, weight=1)
-        surface.grid_rowconfigure(0, weight=1)
+        surface.grid_rowconfigure(1, weight=1)
 
-        body = tk.Frame(surface, bg="#eef5f2")
-        body.grid(row=0, column=0, sticky="nsew", padx=20, pady=(18, 12))
-        body.grid_columnconfigure(0, weight=1)
-        body.grid_rowconfigure(0, weight=3)
-        body.grid_rowconfigure(1, weight=2)
-
-        def card(parent, row_index, column_index, title, accent, *, padx=(0, 0), pady=(0, 0)):
-            frame = tk.Frame(parent, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#cbded6")
-            frame.grid(row=row_index, column=column_index, sticky="nsew", padx=padx, pady=pady)
+        def panel(parent, title, accent="#2563eb"):
+            frame = tk.Frame(parent, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#dbe3ef")
             frame.grid_columnconfigure(0, weight=1)
-            frame.grid_rowconfigure(1, weight=1)
-
             header = tk.Frame(frame, bg="#fbfcf8")
-            header.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 10))
+            header.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 8))
             header.grid_columnconfigure(1, weight=1)
-            accent_styles = {
-                "A": ("#ccfbf1", "#115e59"),
-                "L": ("#dbeafe", "#1d4ed8"),
-                "R": ("#ffedd5", "#c2410c"),
-            }
-            accent_bg, accent_fg = accent_styles.get(accent, ("#e0f2fe", "#075985"))
-            tk.Label(
-                header,
-                text=accent,
-                bg=accent_bg,
-                fg=accent_fg,
-                font=("", 12, "bold"),
-                width=2,
-            ).grid(row=0, column=0, sticky="w")
+            tk.Frame(header, bg=accent, width=4, height=22).grid(row=0, column=0, sticky="nsw")
             tk.Label(
                 header,
                 text=title,
                 bg="#fbfcf8",
                 fg="#0f172a",
-                font=("", 12, "bold"),
-            ).grid(row=0, column=1, sticky="w", padx=(6, 0))
+                font=("", 11, "bold"),
+                anchor="w",
+            ).grid(row=0, column=1, sticky="w", padx=(8, 0))
             return frame, header
 
-        subtitle_card, subtitle_header = card(body, 0, 0, "中文字幕", "A", pady=(0, 16))
-        tk.Button(
-            subtitle_header,
-            text="清空",
-            command=self.clear_subtitles,
-            bg="#fbfcf8",
-            fg="#475569",
-            activebackground="#e0f2fe",
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).grid(row=0, column=3, sticky="e", padx=(0, 4))
-        tk.Button(
-            subtitle_header,
-            text="复制",
-            command=self.copy_subtitles,
-            bg="#fbfcf8",
-            fg="#475569",
-            activebackground="#e0f2fe",
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).grid(row=0, column=4, sticky="e")
-        tk.Button(
-            subtitle_header,
-            text="加入术语",
-            command=self.add_current_subtitle_term,
-            bg="#fbfcf8",
-            fg="#0f766e",
-            activebackground="#f0fdfa",
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).grid(row=0, column=5, sticky="e", padx=(4, 0))
+        def scrollable_panel(parent, title, accent="#2563eb"):
+            frame, header = panel(parent, title, accent)
+            frame.grid_rowconfigure(1, weight=1)
+            viewport = tk.Frame(frame, bg="#fbfcf8")
+            viewport.grid(row=1, column=0, sticky="nsew", padx=0, pady=(0, 10))
+            viewport.grid_columnconfigure(0, weight=1)
+            viewport.grid_rowconfigure(0, weight=1)
+            canvas = tk.Canvas(viewport, bg="#fbfcf8", bd=0, highlightthickness=0)
+            scrollbar = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
+            body = tk.Frame(canvas, bg="#fbfcf8")
+            window_id = canvas.create_window((0, 0), window=body, anchor="nw")
+
+            def update_scrollbar_visibility():
+                bbox = canvas.bbox("all")
+                if not bbox:
+                    scrollbar.grid_remove()
+                    canvas.yview_moveto(0)
+                    return
+                content_height = bbox[3] - bbox[1]
+                viewport_height = max(1, canvas.winfo_height())
+                if content_height <= viewport_height + 2:
+                    scrollbar.grid_remove()
+                    canvas.yview_moveto(0)
+                else:
+                    scrollbar.grid(row=0, column=1, sticky="ns", padx=(0, 6))
+
+            def update_scroll_region(_event=None):
+                canvas.configure(scrollregion=canvas.bbox("all"))
+                canvas.after_idle(update_scrollbar_visibility)
+
+            def update_body_width(event):
+                canvas.itemconfigure(window_id, width=event.width)
+                canvas.after_idle(update_scrollbar_visibility)
+
+            body.bind("<Configure>", update_scroll_region)
+            canvas.bind("<Configure>", update_body_width)
+            canvas.configure(yscrollcommand=scrollbar.set)
+            canvas.grid(row=0, column=0, sticky="nsew")
+            scrollbar.grid(row=0, column=1, sticky="ns", padx=(0, 6))
+            scrollbar.grid_remove()
+
+            def bind_scroll_tree(widget):
+                self._bind_module_scroll(widget, canvas)
+                for child in widget.winfo_children():
+                    bind_scroll_tree(child)
+
+            self._bind_module_scroll(canvas, canvas)
+            return frame, header, body, bind_scroll_tree
+
+        def flat_button(parent, text, command, *, fg="#334155", active="#e2e8f0"):
+            return tk.Button(
+                parent,
+                text=text,
+                command=command,
+                bg="#fbfcf8",
+                fg=fg,
+                activebackground=active,
+                activeforeground=fg,
+                relief="flat",
+                padx=10,
+                pady=4,
+                font=("", 9, "bold"),
+            )
+
+        def status_row(parent, variable, row, *, fg="#475569", wrap=310, columnspan=1):
+            tk.Label(
+                parent,
+                textvariable=variable,
+                bg="#fbfcf8",
+                fg=fg,
+                font=("", 8),
+                anchor="w",
+                justify="left",
+                wraplength=wrap,
+            ).grid(row=row, column=0, columnspan=columnspan, sticky="ew", padx=16, pady=1)
+
+        flow = tk.Frame(surface, bg="#102a43", height=92, bd=0, highlightthickness=1, highlightbackground="#0b1f33")
+        flow.grid(row=0, column=0, sticky="ew")
+        flow.grid_propagate(False)
+        flow.grid_columnconfigure(0, weight=1)
+        flow.grid_columnconfigure(2, weight=1)
+        flow.grid_columnconfigure(4, weight=1)
+        flow.grid_columnconfigure(6, weight=1)
+        flow.grid_columnconfigure(8, weight=1)
+        flow_items = (
+            ("麦克风输入", self.mic_health_var, "#16a34a"),
+            ("ASR识别", self.asr_health_var, "#2563eb"),
+            ("AI翻译", self.translation_health_var, "#7c3aed"),
+            ("字幕呈现", self.presentation_state_var, "#f59e0b"),
+            ("中文语音", self.voice_demo_state_var, "#a855f7"),
+        )
+        for index, (label, variable, accent) in enumerate(flow_items):
+            column = index * 2
+            node = tk.Frame(flow, bg="#102a43")
+            node.grid(row=0, column=column, sticky="ew", padx=(22 if index == 0 else 8, 8), pady=13)
+            tk.Label(node, text=label, bg="#102a43", fg="#e2e8f0", font=("", 9, "bold")).pack(anchor="w")
+            tk.Label(
+                node,
+                textvariable=variable,
+                bg="#102a43",
+                fg=accent,
+                font=("", 8, "bold"),
+                anchor="w",
+                justify="left",
+                wraplength=190,
+            ).pack(anchor="w", pady=(5, 0))
+            if index < len(flow_items) - 1:
+                tk.Label(flow, text=">", bg="#102a43", fg="#64748b", font=("", 14, "bold")).grid(
+                    row=0, column=column + 1, sticky="nsew", pady=30
+                )
+
+        main = tk.Frame(surface, bg="#f4f7fb")
+        main.grid(row=1, column=0, sticky="nsew", padx=18, pady=16)
+        main.grid_columnconfigure(0, weight=5)
+        main.grid_columnconfigure(1, weight=2, minsize=360)
+        main.grid_rowconfigure(0, weight=1)
+
+        left = tk.Frame(main, bg="#f4f7fb")
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+        left.grid_columnconfigure(0, weight=1)
+        left.grid_rowconfigure(0, weight=0, minsize=280)
+        left.grid_rowconfigure(1, weight=1, minsize=180)
+
+        subtitle_card, subtitle_header = panel(left, "中文字幕", "#2563eb")
+        subtitle_card.grid(row=0, column=0, sticky="nsew", pady=(0, 14))
+        subtitle_card.configure(height=280)
+        subtitle_card.grid_propagate(False)
+        subtitle_card.grid_rowconfigure(1, weight=1)
         tk.Label(
             subtitle_header,
             textvariable=self.subtitle_language_var,
-            bg="#ccfbf1",
-            fg="#134e4a",
+            bg="#dbeafe",
+            fg="#1e3a8a",
             font=("", 8, "bold"),
             padx=8,
             pady=4,
-        ).grid(row=0, column=2, sticky="e", padx=(8, 8))
-
+        ).grid(row=0, column=2, sticky="e", padx=(8, 4))
+        flat_button(subtitle_header, "回到最新", self.scroll_subtitles_to_latest, active="#dbeafe").grid(
+            row=0, column=3, sticky="e", padx=(4, 0)
+        )
+        flat_button(subtitle_header, "复制", self.copy_subtitles, active="#dbeafe").grid(
+            row=0, column=4, sticky="e", padx=(4, 0)
+        )
+        flat_button(subtitle_header, "加入术语", self.add_current_subtitle_term, fg="#0f766e", active="#ccfbf1").grid(
+            row=0, column=5, sticky="e", padx=(4, 0)
+        )
         self.subtitle_area = scrolledtext.ScrolledText(
             subtitle_card,
             wrap="word",
             relief="flat",
             borderwidth=0,
             font=("", self.config.subtitle_font_size),
-            bg="#101820",
-            fg="#f7f3e8",
+            bg="#0f172a",
+            fg="#f8fafc",
             insertbackground="#f8fafc",
-            padx=24,
-            pady=20,
+            padx=26,
+            pady=22,
         )
-        self.subtitle_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
-        self.subtitle_area.tag_configure("placeholder", foreground="#9fb3c8")
-        self.subtitle_area.tag_configure("subtitle_source", foreground="#9fb3c8", font=("", max(10, self.config.subtitle_font_size - 8)))
+        self.subtitle_area.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 16))
+        self.subtitle_area.tag_configure("placeholder", foreground="#94a3b8")
+        self.subtitle_area.tag_configure("subtitle_source", foreground="#9fb3c8", font=("", max(7, self.config.subtitle_font_size - 2)))
         self.subtitle_area.tag_configure("subtitle_partial", foreground="#7dd3fc")
-        self.subtitle_area.tag_configure("subtitle_final", foreground="#f7f3e8")
-        self.subtitle_area.tag_configure("subtitle_translated", foreground="#f7f3e8")
+        self.subtitle_area.tag_configure("subtitle_final", foreground="#f8fafc")
+        self.subtitle_area.tag_configure("subtitle_translated", foreground="#f8fafc")
         self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#7c2d12")
         self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
+        self.subtitle_area.bind("<MouseWheel>", self._on_subtitle_mousewheel, add="+")
+        self.subtitle_area.bind("<Button-4>", self._on_subtitle_mousewheel, add="+")
+        self.subtitle_area.bind("<Button-5>", self._on_subtitle_mousewheel, add="+")
 
-        detail_grid = tk.Frame(body, bg="#eef5f2")
-        detail_grid.grid(row=1, column=0, sticky="nsew")
-        detail_grid.grid_columnconfigure(0, weight=3)
-        detail_grid.grid_columnconfigure(1, weight=2)
-        detail_grid.grid_rowconfigure(0, weight=1)
+        detail = tk.Frame(left, bg="#f4f7fb")
+        detail.grid(row=1, column=0, sticky="nsew")
+        detail.grid_columnconfigure(0, weight=3)
+        detail.grid_columnconfigure(1, weight=2)
+        detail.grid_rowconfigure(0, weight=1)
 
-        log_card, log_header = card(detail_grid, 0, 0, "原文 / 日志", "L", padx=(0, 8))
-        tk.Button(
-            log_header,
-            text="清空",
-            command=self.clear_logs,
-            bg="#fbfcf8",
-            fg="#475569",
-            activebackground="#e0f2fe",
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).grid(row=0, column=2, sticky="e", padx=(0, 4))
-        tk.Button(
-            log_header,
-            text="复制",
-            command=self.copy_logs,
-            bg="#fbfcf8",
-            fg="#475569",
-            activebackground="#e0f2fe",
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).grid(row=0, column=3, sticky="e")
+        def update_left_region_heights(event):
+            total_height = max(0, int(event.height))
+            gap = 14
+            min_subtitle = 300
+            max_subtitle = 430
+            min_detail = 220
+            preferred = int(total_height * 0.62)
+            max_allowed = max(200, total_height - gap - min_detail)
+            subtitle_height = max(min_subtitle, min(max_subtitle, preferred, max_allowed))
+            if total_height < subtitle_height + gap + min_detail:
+                subtitle_height = max(240, total_height - gap - min_detail)
+            detail_height = max(200, total_height - gap - subtitle_height)
+            subtitle_card.configure(height=subtitle_height)
+            left.grid_rowconfigure(0, weight=0, minsize=subtitle_height)
+            left.grid_rowconfigure(1, weight=1, minsize=detail_height)
 
+        left.bind("<Configure>", update_left_region_heights, add="+")
+
+        log_card, log_header = panel(detail, "原文 / 日志", "#2563eb")
+        log_card.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
+        log_card.grid_rowconfigure(1, weight=1)
+        flat_button(log_header, "清空", self.clear_logs, active="#dbeafe").grid(row=0, column=2, sticky="e")
+        flat_button(log_header, "复制", self.copy_logs, active="#dbeafe").grid(row=0, column=3, sticky="e", padx=(4, 0))
         self.log_area = scrolledtext.ScrolledText(
             log_card,
             wrap="word",
             relief="flat",
             borderwidth=0,
             font=("", 10),
-            bg="#f1f8ff",
+            bg="#eef6ff",
             fg="#1e3a5f",
             insertbackground="#334155",
-            padx=16,
-            pady=14,
+            padx=14,
+            pady=12,
         )
-        self.log_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
+        self.log_area.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 16))
         self.log_area.tag_configure("placeholder", foreground="#94a3b8")
         self.log_area.insert(tk.END, "识别的原文、日志信息将显示在这里...", "placeholder")
 
-        revision_card, revision_header = card(detail_grid, 0, 1, "修正记录", "R", padx=(8, 0))
-        tk.Button(
-            revision_header,
-            text="清空",
-            command=self.clear_revisions,
-            bg="#fbfcf8",
-            fg="#475569",
-            activebackground="#ffedd5",
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).grid(row=0, column=2, sticky="e", padx=(0, 4))
-        tk.Button(
-            revision_header,
-            text="复制",
-            command=self.copy_revisions,
-            bg="#fbfcf8",
-            fg="#475569",
-            activebackground="#ffedd5",
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).grid(row=0, column=3, sticky="e")
-        tk.Button(
-            revision_header,
-            text="加入术语",
-            command=self.add_current_revision_term,
-            bg="#fbfcf8",
-            fg="#0f766e",
-            activebackground="#f0fdfa",
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).grid(row=0, column=4, sticky="e", padx=(4, 0))
+        revision_card, revision_header = panel(detail, "修正记录", "#f59e0b")
+        revision_card.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
+        revision_card.grid_rowconfigure(1, weight=1)
+        flat_button(revision_header, "清空", self.clear_revisions, active="#ffedd5").grid(row=0, column=2, sticky="e")
+        flat_button(revision_header, "复制", self.copy_revisions, active="#ffedd5").grid(row=0, column=3, sticky="e", padx=(4, 0))
+        flat_button(revision_header, "加入术语", self.add_current_revision_term, fg="#0f766e", active="#ccfbf1").grid(
+            row=0, column=4, sticky="e", padx=(4, 0)
+        )
         self.revision_area = scrolledtext.ScrolledText(
             revision_card,
             wrap="word",
@@ -578,10 +641,10 @@ class SimInterpGUI:
             bg="#fff7ed",
             fg="#431407",
             insertbackground="#431407",
-            padx=16,
-            pady=14,
+            padx=14,
+            pady=12,
         )
-        self.revision_area.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 18))
+        self.revision_area.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 16))
         self.revision_area.tag_configure("placeholder", foreground="#c2410c")
         self.revision_area.tag_configure("revision_title", foreground="#9a3412", font=("", 10, "bold"))
         self.revision_area.tag_configure("revision_before", foreground="#7c2d12")
@@ -591,127 +654,61 @@ class SimInterpGUI:
         self.revision_area.tag_configure("terminology_hit", foreground="#0f766e", font=("", 10, "bold"))
         self.revision_area.insert(tk.END, "自动修正记录将显示在这里...", "placeholder")
 
-        bottom = tk.Frame(surface, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#cbded6", height=148)
-        bottom.grid(row=1, column=0, sticky="ew")
-        bottom.grid_columnconfigure(2, weight=1)
-        bottom.grid_propagate(False)
+        right = tk.Frame(main, bg="#f4f7fb")
+        right.grid(row=0, column=1, sticky="nsew")
+        right.grid_columnconfigure(0, weight=1)
+        for row in range(4):
+            right.grid_rowconfigure(row, weight=1, minsize=108)
 
-        status_chip = tk.Frame(bottom, bg="#ecfdf5")
-        status_chip.grid(row=0, column=0, padx=(22, 10), pady=18, sticky="w")
-        tk.Label(status_chip, text="●", bg="#ecfdf5", fg="#22c55e", font=("", 10, "bold")).pack(
-            side=tk.LEFT, padx=(8, 4)
-        )
-        self.status_label = tk.Label(
-            status_chip,
-            textvariable=self.status_var,
-            bg="#ecfdf5",
-            fg="#334155",
-            font=("", 9, "bold"),
-            padx=8,
-            pady=5,
-        )
-        self.status_label.pack(side=tk.LEFT)
+        def update_right_module_heights(event):
+            total_height = max(0, int(event.height))
+            gap_total = 30
+            targets = (150, 150, 145, 150)
+            minimums = (108, 108, 108, 108)
+            available = max(sum(minimums), total_height - gap_total)
+            scale = min(1.0, available / max(1, sum(targets)))
+            for index, (target, minimum) in enumerate(zip(targets, minimums)):
+                right.grid_rowconfigure(index, minsize=max(minimum, int(target * scale)))
 
-        tk.Label(
-            bottom,
-            textvariable=self.input_device_state_var,
-            bg="#e0f2fe",
-            fg="#075985",
-            font=("", 9, "bold"),
-            padx=14,
-            pady=7,
-            wraplength=220,
-            justify="left",
-        ).grid(row=0, column=1, pady=18, sticky="w")
+        right.bind("<Configure>", update_right_module_heights, add="+")
 
-        metrics = tk.Frame(bottom, bg="#fbfcf8")
-        metrics.grid(row=0, column=2, sticky="ew", padx=(12, 12), pady=8)
-        metrics.grid_columnconfigure(0, weight=1)
-        metrics.grid_columnconfigure(1, weight=1)
+        input_panel, _input_header, input_body, bind_input_scroll = scrollable_panel(right, "输入音频", "#16a34a")
+        input_panel.grid(row=0, column=0, sticky="nsew", pady=(0, 10))
+        input_body.grid_columnconfigure(0, weight=1)
         self.audio_level_bar = ttk.Progressbar(
-            metrics,
+            input_body,
             variable=self.audio_meter_var,
             maximum=100,
             mode="determinate",
         )
-        self.audio_level_bar.grid(row=0, column=0, columnspan=2, sticky="ew", padx=(0, 10), pady=(0, 4))
-        for index, variable in enumerate(
-            (
-                self.audio_quality_var,
-                self.audio_level_var,
-                self.audio_noise_var,
-                self.speech_state_var,
-                self.segment_state_var,
-                self.audio_recommendation_var,
-                self.latency_state_var,
-                self.queue_state_var,
-                self.asr_mode_var,
-                self.language_state_var,
-                self.presentation_state_var,
-                self.tts_state_var,
-                self.voice_demo_state_var,
-                self.competition_latency_var,
-                self.competition_count_var,
-            )
-        ):
-            tk.Label(
-                metrics,
-                textvariable=variable,
-                bg="#fbfcf8",
-                fg="#475569",
-                font=("", 8),
-                anchor="w",
-                justify="left",
-                wraplength=280,
-            ).grid(row=index // 2 + 1, column=index % 2, sticky="ew", padx=(0, 10), pady=1)
+        self.audio_level_bar.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 8))
+        status_row(input_body, self.input_device_state_var, 2)
+        status_row(input_body, self.audio_quality_var, 3)
+        status_row(input_body, self.audio_level_var, 4)
+        status_row(input_body, self.speech_state_var, 5)
+        status_row(input_body, self.audio_recommendation_var, 6, fg="#0f766e")
+        bind_input_scroll(input_body)
 
-        actions = tk.Frame(bottom, bg="#fbfcf8")
-        actions.grid(row=0, column=3, padx=22, pady=12, sticky="e")
+        ai_panel, _ai_header, ai_body, bind_ai_scroll = scrollable_panel(right, "AI 链路", "#2563eb")
+        ai_panel.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
+        ai_body.grid_columnconfigure(0, weight=1)
+        status_row(ai_body, self.asr_health_var, 1)
+        status_row(ai_body, self.translation_health_var, 2)
+        status_row(ai_body, self.language_state_var, 3)
+        status_row(ai_body, self.latency_state_var, 4, fg="#1e3a8a")
+        status_row(ai_body, self.queue_state_var, 5)
+        status_row(ai_body, self.demo_health_var, 6, fg="#0f766e")
+        bind_ai_scroll(ai_body)
 
-        self.mic_test_btn = tk.Button(
-            actions,
-            text="测试麦克风",
-            command=self.start_microphone_test,
-            bg="#eff6ff",
-            fg="#1e3a8a",
-            activebackground="#dbeafe",
-            relief="solid",
-            bd=1,
-            padx=12,
-            pady=8,
-        )
-        self.mic_test_btn.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.subtitle_window_btn = tk.Button(
-            actions,
-            text="字幕窗",
-            command=self.open_subtitle_window,
-            bg="#fef3c7",
-            fg="#78350f",
-            activebackground="#fde68a",
-            relief="solid",
-            bd=1,
-            padx=12,
-            pady=8,
-        )
-        self.subtitle_window_btn.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.clear_subtitles_btn = tk.Button(
-            actions,
-            text="清空",
-            command=self.clear_subtitles,
-            bg="#f8fafc",
-            fg="#334155",
-            activebackground="#f1f5f9",
-            relief="solid",
-            bd=1,
-            padx=12,
-            pady=8,
-        )
-        self.clear_subtitles_btn.pack(side=tk.LEFT, padx=(0, 8))
-
+        voice_panel, _voice_header, voice_body, bind_voice_scroll = scrollable_panel(right, "语音输出", "#7c3aed")
+        voice_panel.grid(row=2, column=0, sticky="nsew", pady=(0, 10))
+        voice_body.grid_columnconfigure(0, weight=1)
+        voice_body.grid_columnconfigure(1, weight=1)
+        status_row(voice_body, self.presentation_state_var, 1, columnspan=2)
+        status_row(voice_body, self.tts_state_var, 2, fg="#5b21b6", columnspan=2)
+        status_row(voice_body, self.voice_demo_state_var, 3, fg="#7c3aed", columnspan=2)
         self.stop_tts_btn = tk.Button(
-            actions,
+            voice_body,
             text="停止播报",
             command=self.stop_current_tts,
             state=tk.DISABLED,
@@ -723,57 +720,108 @@ class SimInterpGUI:
             relief="solid",
             bd=1,
             padx=10,
-            pady=8,
+            pady=7,
+            font=("", 9, "bold"),
         )
-        self.stop_tts_btn.pack(side=tk.LEFT, padx=(0, 8))
-
+        self.stop_tts_btn.grid(row=4, column=0, sticky="ew", padx=(16, 5), pady=(12, 16))
         self.clear_tts_queue_btn = tk.Button(
-            actions,
+            voice_body,
             text="清空播报",
             command=self.clear_tts_queue,
             state=tk.DISABLED,
             bg="#e5e7eb",
             fg="#64748b",
             disabledforeground="#94a3b8",
-            activebackground="#f1f5f9",
-            activeforeground="#334155",
+            activebackground="#ede9fe",
+            activeforeground="#5b21b6",
             relief="solid",
             bd=1,
             padx=10,
-            pady=8,
+            pady=7,
+            font=("", 9, "bold"),
         )
-        self.clear_tts_queue_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.clear_tts_queue_btn.grid(row=4, column=1, sticky="ew", padx=(5, 16), pady=(12, 16))
+        bind_voice_scroll(voice_body)
 
-        self.demo_start_btn = tk.Button(
+        showcase_panel, _showcase_header, showcase_body, bind_showcase_scroll = scrollable_panel(right, "实时指标", "#f59e0b")
+        showcase_panel.grid(row=3, column=0, sticky="nsew")
+        showcase_body.grid_columnconfigure(0, weight=1)
+        status_row(showcase_body, self.competition_latency_var, 1, fg="#92400e")
+        status_row(showcase_body, self.competition_count_var, 2, fg="#92400e")
+        status_row(showcase_body, self.subtitle_session_count_var, 3, fg="#0f766e")
+        status_row(showcase_body, self.revision_summary_var, 4, fg="#c2410c")
+        tk.Frame(showcase_body, bg="#dbe3ef", height=1).grid(row=5, column=0, sticky="ew", padx=16, pady=8)
+        subtitle_tools = tk.Frame(showcase_body, bg="#fbfcf8")
+        subtitle_tools.grid(row=6, column=0, sticky="ew", padx=16, pady=(0, 16))
+        subtitle_tools.grid_columnconfigure(0, weight=1)
+        subtitle_tools.grid_columnconfigure(1, weight=1)
+        self.subtitle_window_btn = tk.Button(
+            subtitle_tools,
+            text="字幕窗",
+            command=self.open_subtitle_window,
+            bg="#fef3c7",
+            fg="#78350f",
+            activebackground="#fde68a",
+            relief="solid",
+            bd=1,
+            padx=10,
+            pady=7,
+            font=("", 9, "bold"),
+        )
+        self.subtitle_window_btn.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+        self.clear_subtitles_btn = tk.Button(
+            subtitle_tools,
+            text="清空字幕",
+            command=self.clear_subtitles,
+            bg="#f8fafc",
+            fg="#334155",
+            activebackground="#e2e8f0",
+            relief="solid",
+            bd=1,
+            padx=10,
+            pady=7,
+            font=("", 9, "bold"),
+        )
+        self.clear_subtitles_btn.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+        bind_showcase_scroll(showcase_body)
+
+        command_bar = tk.Frame(surface, bg="#fbfcf8", bd=0, highlightthickness=1, highlightbackground="#dbe3ef", height=58)
+        command_bar.grid(row=2, column=0, sticky="ew")
+        command_bar.grid_columnconfigure(1, weight=1)
+        command_bar.grid_propagate(False)
+        status_chip = tk.Frame(command_bar, bg="#ecfdf5")
+        status_chip.grid(row=0, column=0, padx=(18, 10), pady=11, sticky="w")
+        tk.Label(status_chip, text="●", bg="#ecfdf5", fg="#22c55e", font=("", 10, "bold")).pack(
+            side=tk.LEFT, padx=(8, 4)
+        )
+        self.status_label = tk.Label(
+            status_chip,
+            textvariable=self.status_var,
+            bg="#ecfdf5",
+            fg="#334155",
+            font=("", 9, "bold"),
+            padx=8,
+            pady=3,
+        )
+        self.status_label.pack(side=tk.LEFT)
+
+        actions = tk.Frame(command_bar, bg="#fbfcf8")
+        actions.grid(row=0, column=2, padx=18, pady=9, sticky="e")
+        self.mic_test_btn = tk.Button(
             actions,
-            text="字幕演示",
-            command=self.start_demo_listening,
-            bg="#0f766e",
-            fg="#ffffff",
-            activebackground="#115e59",
-            activeforeground="#ffffff",
-            relief="flat",
-            padx=16,
-            pady=9,
-            font=("", 10, "bold"),
+            text="测试麦克风",
+            command=self.start_microphone_test,
+            bg="#eff6ff",
+            fg="#1e3a8a",
+            activebackground="#dbeafe",
+            activeforeground="#1e3a8a",
+            relief="solid",
+            bd=1,
+            padx=10,
+            pady=5,
+            font=("", 9, "bold"),
         )
-        self.demo_start_btn.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.voice_demo_start_btn = tk.Button(
-            actions,
-            text="语音演示",
-            command=self.start_voice_demo_listening,
-            bg="#7c3aed",
-            fg="#ffffff",
-            activebackground="#6d28d9",
-            activeforeground="#ffffff",
-            relief="flat",
-            padx=16,
-            pady=9,
-            font=("", 10, "bold"),
-        )
-        self.voice_demo_start_btn.pack(side=tk.LEFT, padx=(0, 8))
-
+        self.mic_test_btn.pack(side=tk.LEFT, padx=(0, 8))
         self.start_btn = tk.Button(
             actions,
             text="开始收音",
@@ -783,12 +831,11 @@ class SimInterpGUI:
             activebackground="#1d4ed8",
             activeforeground="#ffffff",
             relief="flat",
-            padx=18,
-            pady=9,
-            font=("", 10, "bold"),
+            padx=15,
+            pady=6,
+            font=("", 9, "bold"),
         )
         self.start_btn.pack(side=tk.LEFT, padx=(0, 8))
-
         self.pause_btn = tk.Button(
             actions,
             text="暂停",
@@ -800,12 +847,11 @@ class SimInterpGUI:
             activebackground="#dbe3ef",
             activeforeground="#334155",
             relief="flat",
-            padx=18,
-            pady=9,
-            font=("", 10, "bold"),
+            padx=15,
+            pady=6,
+            font=("", 9, "bold"),
         )
         self.pause_btn.pack(side=tk.LEFT, padx=(0, 8))
-
         self.stop_btn = tk.Button(
             actions,
             text="停止",
@@ -814,17 +860,45 @@ class SimInterpGUI:
             bg="#e5e7eb",
             fg="#64748b",
             disabledforeground="#94a3b8",
-            activebackground="#dbe3ef",
-            activeforeground="#334155",
+            activebackground="#fee2e2",
+            activeforeground="#991b1b",
             relief="flat",
-            padx=18,
-            pady=9,
-            font=("", 10, "bold"),
+            padx=15,
+            pady=6,
+            font=("", 9, "bold"),
         )
-        self.stop_btn.pack(side=tk.LEFT)
+        self.stop_btn.pack(side=tk.LEFT, padx=(0, 14))
+        self.demo_start_btn = tk.Button(
+            actions,
+            text="字幕演示",
+            command=self.start_demo_listening,
+            bg="#16a34a",
+            fg="#ffffff",
+            activebackground="#15803d",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=13,
+            pady=6,
+            font=("", 9, "bold"),
+        )
+        self.demo_start_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.voice_demo_start_btn = tk.Button(
+            actions,
+            text="语音演示",
+            command=self.start_voice_demo_listening,
+            bg="#7c3aed",
+            fg="#ffffff",
+            activebackground="#6d28d9",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=13,
+            pady=6,
+            font=("", 9, "bold"),
+        )
+        self.voice_demo_start_btn.pack(side=tk.LEFT)
 
     def _create_recap_tab(self):
-        surface = tk.Frame(self.recap_tab, bg="#eef5f2")
+        surface = tk.Frame(self.recap_tab, bg="#f4f7fb")
         surface.pack(fill="both", expand=True, padx=20, pady=18)
         surface.grid_columnconfigure(0, weight=1)
         surface.grid_rowconfigure(1, weight=1)
@@ -919,12 +993,12 @@ class SimInterpGUI:
         self.recap_area.insert(tk.END, "会话复盘将显示在这里...", "placeholder")
 
     def _create_settings_tab_v2(self):
-        surface = tk.Frame(self.settings_tab, bg="#eef5f2")
+        surface = tk.Frame(self.settings_tab, bg="#f4f7fb")
         surface.pack(fill="both", expand=True)
 
-        canvas = tk.Canvas(surface, bg="#eef5f2", bd=0, highlightthickness=0)
+        canvas = tk.Canvas(surface, bg="#f4f7fb", bd=0, highlightthickness=0)
         scrollbar = ttk.Scrollbar(surface, orient="vertical", command=canvas.yview)
-        content = tk.Frame(canvas, bg="#eef5f2")
+        content = tk.Frame(canvas, bg="#f4f7fb")
         content_window = canvas.create_window((0, 0), window=content, anchor="nw")
 
         def update_scroll_region(_event):
@@ -1241,7 +1315,7 @@ class SimInterpGUI:
         self.subtitle_font_size_combo = combo(
             subtitle_card,
             self.subtitle_font_size_var,
-            ["12", "14", "16", "18", "20", "22", "24", "26", "28", "30", "32", "34", "36"],
+            ["8", "10", "12", "14", "16", "18", "20", "22", "24", "26", "28", "30", "32", "34", "36"],
             True,
         )
         self.subtitle_font_size_combo.bind("<<ComboboxSelected>>", self._on_subtitle_font_size_selected)
@@ -1249,7 +1323,7 @@ class SimInterpGUI:
 
         self.subtitle_max_lines_var = tk.StringVar(value=str(self.config.subtitle_max_lines))
         self.subtitle_max_lines_combo = combo(subtitle_card, self.subtitle_max_lines_var, ["3", "4", "5", "6"], True)
-        add_field(subtitle_card, subtitle_row, "最近行数", self.subtitle_max_lines_combo)
+        add_field(subtitle_card, subtitle_row, "悬浮字幕行数", self.subtitle_max_lines_combo)
 
         self.subtitle_bilingual_var = tk.BooleanVar(value=self.config.subtitle_bilingual)
         self.subtitle_bilingual_check = check(subtitle_card, "中英双语", self.subtitle_bilingual_var)
@@ -1678,7 +1752,7 @@ class SimInterpGUI:
 
         self.subtitle_max_lines_var = tk.StringVar(value=str(self.config.subtitle_max_lines))
         self.subtitle_max_lines_combo = combo(self.subtitle_max_lines_var, ["3", "4", "5", "6"], True)
-        add_field("最近行数", self.subtitle_max_lines_combo)
+        add_field("悬浮字幕行数", self.subtitle_max_lines_combo)
 
         self.subtitle_bilingual_var = tk.BooleanVar(value=self.config.subtitle_bilingual)
         self.subtitle_bilingual_check = check("中英双语", self.subtitle_bilingual_var)
@@ -2296,7 +2370,7 @@ class SimInterpGUI:
             state="readonly",
         )
         self.subtitle_max_lines_combo["values"] = ["3", "4", "5", "6"]
-        add_setting("最近行数", self.subtitle_max_lines_combo)
+        add_setting("悬浮字幕行数", self.subtitle_max_lines_combo)
 
         self.subtitle_bilingual_var = tk.BooleanVar(value=self.config.subtitle_bilingual)
         self.subtitle_bilingual_check = tk.Checkbutton(
@@ -2866,10 +2940,10 @@ class SimInterpGUI:
         translation_ms = self._format_ms(snapshot.latest_translation_ms)
         tts_ms = self._format_ms(snapshot.latest_tts_ms)
         self.competition_latency_var.set(
-            f"比赛延迟：首临时 {first_partial} / Final {final_latency} / 翻译 {translation_ms} / TTS {tts_ms} / 平均 {average_latency}"
+            f"实时延迟：首临时 {first_partial} / Final {final_latency} / 翻译 {translation_ms} / TTS {tts_ms} / 平均 {average_latency}"
         )
         self.competition_count_var.set(
-            "比赛统计：修正 {corrections} / 术语 {terms} / 导出 {exports} / 片段 {segments} / 语音已播 {spoken} / 丢弃 {dropped} / 失败 {failed}".format(
+            "会话统计：修正 {corrections} / 术语 {terms} / 导出 {exports} / 片段 {segments} / 语音已播 {spoken} / 丢弃 {dropped} / 失败 {failed}".format(
                 corrections=snapshot.correction_count,
                 terms=snapshot.terminology_hit_count,
                 exports=snapshot.exported_segment_count,
@@ -3094,7 +3168,7 @@ class SimInterpGUI:
         self._set_status(f"已清空 {dropped} 条待播译文" if dropped else "播报队列为空")
 
     def _get_subtitle_font_size(self) -> int:
-        return max(12, min(36, int(self.subtitle_font_size_var.get())))
+        return max(8, min(36, int(self.subtitle_font_size_var.get())))
 
     def _get_subtitle_max_lines(self) -> int:
         return max(3, min(6, int(self.subtitle_max_lines_var.get())))
@@ -3105,13 +3179,90 @@ class SimInterpGUI:
     def _apply_subtitle_text_style(self, font_size: int) -> None:
         if not hasattr(self, "subtitle_area"):
             return
-        source_font_size = max(10, font_size - 8)
+        source_font_size = max(7, font_size - 2)
         self.subtitle_area.configure(font=("", font_size))
         self.subtitle_area.tag_configure("subtitle_source", foreground="#9fb3c8", font=("", source_font_size))
         self.subtitle_area.tag_configure("subtitle_partial", foreground="#7dd3fc")
         self.subtitle_area.tag_configure("subtitle_final", foreground="#f7f3e8")
         self.subtitle_area.tag_configure("subtitle_translated", foreground="#f7f3e8")
         self.subtitle_area.tag_configure("subtitle_revised", foreground="#fde68a", background="#7c2d12")
+
+    def _subtitle_is_near_bottom(self) -> bool:
+        if not hasattr(self, "subtitle_area"):
+            return True
+        try:
+            _, bottom = self.subtitle_area.yview()
+        except tk.TclError:
+            return True
+        return bottom >= 0.98
+
+    def _refresh_subtitle_follow_state(self) -> None:
+        if getattr(self, "_rendering_subtitles", False):
+            return
+        if self._subtitle_is_near_bottom():
+            self._subtitle_follow_latest = True
+
+    def _on_subtitle_mousewheel(self, event=None) -> None:
+        delta = getattr(event, "delta", 0)
+        button = getattr(event, "num", None)
+        if delta > 0 or button == 4:
+            self._subtitle_follow_latest = False
+        self.root.after_idle(self._refresh_subtitle_follow_state)
+
+    def _module_scroll_direction(self, event) -> tuple[int, int]:
+        button = getattr(event, "num", None)
+        if button == 4:
+            return -1, 1
+        if button == 5:
+            return 1, 1
+        delta = getattr(event, "delta", 0)
+        if delta == 0:
+            return 0, 0
+        steps = max(1, abs(delta) // 120)
+        return (-1 if delta > 0 else 1), steps
+
+    def _scroll_module_canvas(self, canvas, event=None):
+        direction, steps = self._module_scroll_direction(event)
+        if direction == 0:
+            return "break"
+        try:
+            top, bottom = canvas.yview()
+        except tk.TclError:
+            return "break"
+        if bottom - top >= 0.999:
+            return "break"
+        if direction < 0 and top <= 0.001:
+            return "break"
+        if direction > 0 and bottom >= 0.999:
+            return "break"
+        canvas.yview_scroll(direction * steps, "units")
+        return "break"
+
+    def _bind_module_scroll(self, widget, canvas) -> None:
+        widget.bind("<MouseWheel>", lambda event, target=canvas: self._scroll_module_canvas(target, event), add="+")
+        widget.bind("<Button-4>", lambda event, target=canvas: self._scroll_module_canvas(target, event), add="+")
+        widget.bind("<Button-5>", lambda event, target=canvas: self._scroll_module_canvas(target, event), add="+")
+
+    def scroll_subtitles_to_latest(self) -> None:
+        self._subtitle_follow_latest = True
+        if hasattr(self, "subtitle_area"):
+            self.subtitle_area.see(tk.END)
+        self._set_status("已回到最新字幕")
+
+    def _build_subtitle_render_signature(self, lines) -> tuple[tuple[str, str], ...]:
+        return tuple((line.role, line.text) for line in lines)
+
+    def _update_subtitle_session_count(self) -> None:
+        if hasattr(self, "subtitle_session_count_var"):
+            self.subtitle_session_count_var.set(f"本次录音已翻译 {self.subtitle_buffer.stable_entry_count()} 条")
+
+    def _reset_subtitle_session_view(self) -> int:
+        self._subtitle_session_version += 1
+        self._subtitle_follow_latest = True
+        self._subtitle_render_signature = None
+        self.subtitle_buffer.clear()
+        self._render_subtitles()
+        return self._subtitle_session_version
 
     def _on_scenario_preset_selected(self, _event=None) -> None:
         scenario_key = normalize_scenario_preset(self.scenario_preset_var.get())
@@ -3434,15 +3585,7 @@ class SimInterpGUI:
         self.subtitle_font_size_var.set(str(font_size))
 
         if self.subtitle_buffer.max_lines != max_lines:
-            current_entries = self.subtitle_buffer.entries()[-max_lines:]
-            self.subtitle_buffer = SubtitleBuffer(max_lines=max_lines)
-            for entry in current_entries:
-                self.subtitle_buffer.append(
-                    entry.segment_id,
-                    entry.source_text,
-                    entry.translated_text,
-                    entry.status,
-                )
+            self.subtitle_buffer.set_max_lines(max_lines)
             self.subtitle_window.buffer = self.subtitle_buffer
 
         self._apply_subtitle_text_style(font_size)
@@ -3484,6 +3627,8 @@ class SimInterpGUI:
         self.subtitle_window.open()
 
     def clear_subtitles(self):
+        self._subtitle_follow_latest = True
+        self._subtitle_render_signature = None
         self.subtitle_buffer.clear()
         self._render_subtitles()
 
@@ -3825,11 +3970,17 @@ class SimInterpGUI:
         source_text: str,
         translated_text: str,
         status: str = "translated",
+        *,
+        session_version: int | None = None,
     ) -> None:
         if not getattr(self.config, "enable_subtitle", True):
             return
+        if session_version is not None and session_version != self._subtitle_session_version:
+            return
 
         def _update():
+            if session_version is not None and session_version != self._subtitle_session_version:
+                return
             if action == "update":
                 self.subtitle_buffer.update(segment_id, source_text, translated_text, status)
             else:
@@ -3838,17 +3989,43 @@ class SimInterpGUI:
         self.root.after(0, _update)
 
     def _render_subtitles(self):
-        self.subtitle_area.delete("1.0", tk.END)
+        if not hasattr(self, "subtitle_area"):
+            return
+        previous_yview = self.subtitle_area.yview()
+        should_follow_latest = self._subtitle_follow_latest or self._subtitle_is_near_bottom()
         lines = self.subtitle_buffer.render_lines(show_source=self.config.subtitle_bilingual)
-        if lines:
-            for index, line in enumerate(lines):
-                if index:
-                    self.subtitle_area.insert(tk.END, "\n")
-                if line.text:
-                    self.subtitle_area.insert(tk.END, line.text, f"subtitle_{line.role}")
+        signature = self._build_subtitle_render_signature(lines)
+        self._update_subtitle_session_count()
+        if signature == self._subtitle_render_signature:
+            self.subtitle_window.update()
+            return
+
+        self._rendering_subtitles = True
+        try:
+            self.subtitle_area.delete("1.0", tk.END)
+            if lines:
+                for index, line in enumerate(lines):
+                    if index:
+                        self.subtitle_area.insert(tk.END, "\n")
+                    if line.text:
+                        self.subtitle_area.insert(tk.END, line.text, f"subtitle_{line.role}")
+            else:
+                self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
+        finally:
+            self._rendering_subtitles = False
+        self._subtitle_render_signature = signature
+        if not lines:
+            self._subtitle_follow_latest = True
+            self.subtitle_area.see(tk.END)
+        elif should_follow_latest:
+            self._subtitle_follow_latest = True
+            self.subtitle_area.see(tk.END)
         else:
-            self.subtitle_area.insert(tk.END, "翻译结果将实时显示在这里...", "placeholder")
-        self.subtitle_area.see(tk.END)
+            self._subtitle_follow_latest = False
+            try:
+                self.subtitle_area.yview_moveto(previous_yview[0])
+            except tk.TclError:
+                pass
         self.subtitle_window.update()
 
     def start_listening(self):
@@ -3935,9 +4112,8 @@ class SimInterpGUI:
         self.tts_speak_revisions_check.config(state=tk.DISABLED)
         self._set_tts_controls_running(self.config.enable_tts)
         
-        # Clear subtitle and log areas
-        self.subtitle_buffer.clear()
-        self._render_subtitles()
+        # Clear the current recording view before starting a new session.
+        self._reset_subtitle_session_view()
         self._reset_showcase_stats()
         self._render_revisions()
         self.session_snapshot = None
@@ -3957,10 +4133,22 @@ class SimInterpGUI:
         try:
             # Initialize components (Background Thread)
             # Note: GuiLogger uses root.after so it's thread-safe
+            subtitle_session_version = self._subtitle_session_version
+
+            def subtitle_callback(action, segment_id, source_text, translated_text, status):
+                self._on_subtitle_entry(
+                    action,
+                    segment_id,
+                    source_text,
+                    translated_text,
+                    status,
+                    session_version=subtitle_session_version,
+                )
+
             logger = GuiLogger(
                 self.config.log_file,
                 self.log_area,
-                self._on_subtitle_entry,
+                subtitle_callback,
                 self._on_revision_record,
                 self._on_terminology_hits,
                 self._set_status,
